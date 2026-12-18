@@ -30,6 +30,44 @@ function drush_zz_fix_permissions_post_provision_verify() {
 }
 
 /**
+ * Implements drush_HOOK_post_COMMAND().
+ *
+ * A deploy (Migrate, Clone, Restore) writes the site's files as the backend
+ * user, and the fixer walks a site's files only on the day's first Verify,
+ * while its day marker is missing from them. The deploy removes the marker,
+ * so the Verify that follows it walks the files again.
+ */
+function drush_zz_fix_permissions_post_provision_deploy() {
+  if (d()->type === 'site') {
+    _zz_fix_permissions_drop_day_marker(d()->site_path);
+  }
+}
+
+/**
+ * Removes the permissions fixer's day markers from the site's files.
+ *
+ * @param string $site_path
+ *   The site directory; its files/ may be a link to the site's files store.
+ */
+function _zz_fix_permissions_drop_day_marker($site_path) {
+  $markers = glob(rtrim($site_path, '/') . '/files/permissions-fixed-*.pid');
+  if (!is_array($markers)) {
+    return;
+  }
+  foreach ($markers as $marker) {
+    if (is_link($marker) || !is_file($marker)) {
+      continue;
+    }
+    if (@unlink($marker)) {
+      drush_log(dt('Removed @name from the site files, so the next Verify sets their permissions.', array('@name' => basename($marker))), 'notice');
+    }
+    else {
+      drush_log(dt('Could not remove @name from the site files; the next Verify may skip them.', array('@name' => basename($marker))), 'notice');
+    }
+  }
+}
+
+/**
  * Implements hook_provision_drupal_create_directories_alter().
  */
 function zz_fix_permissions_provision_drupal_create_directories_alter(&$chmod, $url) {
