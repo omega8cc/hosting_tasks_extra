@@ -148,6 +148,11 @@ function hosting_tasks_extra_site_is_foreign_cms($node) {
     && hosting_txp_platform_is_txp($node->platform)) {
     return TRUE;
   }
+  // A static copy: plain files, with no code to run and no database.
+  if (function_exists('hosting_static_platform_is_static')
+    && hosting_static_platform_is_static($node->platform)) {
+    return TRUE;
+  }
   return FALSE;
 }
 
@@ -157,7 +162,7 @@ function hosting_tasks_extra_site_is_foreign_cms($node) {
  * Grav keeps the button: the backend routes it through grav clearcache.
  * Textpattern keeps no server-side cache at all, and the Drupal path would
  * clear only Drush's own cache while logging success -- hide it rather than
- * ship that.
+ * ship that. A static copy has no cache either.
  */
 function hosting_tasks_extra_flush_cache_task_access($node, $task) {
   if (!hosting_task_menu_access($node, $task)) {
@@ -165,6 +170,10 @@ function hosting_tasks_extra_flush_cache_task_access($node, $task) {
   }
   if (isset($node->platform) && function_exists('hosting_txp_platform_is_txp')
     && hosting_txp_platform_is_txp($node->platform)) {
+    return FALSE;
+  }
+  if (isset($node->platform) && function_exists('hosting_static_platform_is_static')
+    && hosting_static_platform_is_static($node->platform)) {
     return FALSE;
   }
   return TRUE;
@@ -193,7 +202,8 @@ function hosting_tasks_extra_utf8mb4_convert_task_access($node, $task) {
     return FALSE;
   }
   // The converter is Drupal-7-shaped end to end; a foreign-CMS site either
-  // has no database at all (Grav) or was created utf8mb4 from birth (TXP).
+  // has no database at all (Grav, a static copy) or was created utf8mb4 from
+  // birth (TXP).
   if (hosting_tasks_extra_site_is_foreign_cms($node)) {
     return FALSE;
   }
@@ -203,8 +213,8 @@ function hosting_tasks_extra_utf8mb4_convert_task_access($node, $task) {
 /**
  * Access callback for the updates_report task.
  *
- * Grav and Textpattern have no update report to give; Backdrop keeps the button
- * and the backend says what it can report there.
+ * Grav, Textpattern and a static copy have no update report to give; Backdrop
+ * keeps the button and the backend says what it can report there.
  */
 function hosting_tasks_extra_updates_report_task_access($node, $task) {
   if (!hosting_task_menu_access($node, $task)) {
@@ -527,8 +537,8 @@ function hosting_tasks_extra_form_alter(&$form, &$form_state, $form_id) {
 /**
  * Access callback for the rebuild_registry task.
  *
- * Hidden on foreign-CMS sites (Grav, Textpattern): no registry and no
- * service container exist there (the backend command also refuses honestly
+ * Hidden on foreign-CMS sites (Grav, Textpattern, static copies): no registry
+ * and no service container exist there (the backend command also refuses honestly
  * if invoked directly). Inert where those frontend modules are absent.
  */
 function hosting_tasks_extra_rebuild_registry_task_access($node, $task) {
@@ -937,9 +947,7 @@ function _hosting_tasks_extra_drupal_upgrade_targets($site, $account) {
     if (!is_object($target) || $target->type != 'platform' || $target->platform_status != HOSTING_PLATFORM_ENABLED || empty($target->publish_path)) {
       continue;
     }
-    if ((function_exists('hosting_backdrop_platform_is_backdrop') && hosting_backdrop_platform_is_backdrop($nid))
-      || (function_exists('hosting_grav_platform_is_grav') && hosting_grav_platform_is_grav($nid))
-      || (function_exists('hosting_txp_platform_is_txp') && hosting_txp_platform_is_txp($nid))) {
+    if (hosting_tasks_extra_platform_is_foreign($nid)) {
       continue;
     }
     $entry = _hosting_tasks_extra_drupal_upgrade_target($site, $platform, $source_root, $release, $modules, $platform_modes, $site_modes, $target, $instance, $core_profile);
@@ -1467,6 +1475,11 @@ function hosting_tasks_extra_drupal_upgrade_runs($site) {
     $args = db_query("SELECT name, value FROM {hosting_task_arguments} WHERE vid = :vid", array(':vid' => $row->vid))->fetchAllKeyed();
     $copy = 'back-' . $row->nid . '.temp.' . hosting_tasks_extra_drupal_upgrade_site_name($site);
     $copy_node = hosting_get_site_by_url($copy);
+    // A static copy that took the place of the way back has its name, and no
+    // site to go back to: the way back is gone.
+    if (is_object($copy_node) && function_exists('hosting_static_site_is_static') && hosting_static_site_is_static($copy_node)) {
+      $copy_node = FALSE;
+    }
     // A row without the platform it left is read from where its copy was
     // made: the way back is always made on the platform the site was on.
     $source = !empty($args['source_platform']) ? (int) $args['source_platform'] : (is_object($copy_node) ? (int) $copy_node->platform : 0);
@@ -2060,12 +2073,14 @@ function hosting_tasks_extra_platform_release($platform) {
 }
 
 /**
- * Whether a platform runs Backdrop, Grav or Textpattern.
+ * Whether a platform runs Backdrop, Grav or Textpattern, or holds static
+ * copies.
  */
 function hosting_tasks_extra_platform_is_foreign($nid) {
   return (function_exists('hosting_backdrop_platform_is_backdrop') && hosting_backdrop_platform_is_backdrop($nid))
     || (function_exists('hosting_grav_platform_is_grav') && hosting_grav_platform_is_grav($nid))
-    || (function_exists('hosting_txp_platform_is_txp') && hosting_txp_platform_is_txp($nid));
+    || (function_exists('hosting_txp_platform_is_txp') && hosting_txp_platform_is_txp($nid))
+    || (function_exists('hosting_static_platform_is_static') && hosting_static_platform_is_static($nid));
 }
 
 /**
