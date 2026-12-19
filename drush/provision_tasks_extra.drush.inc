@@ -142,7 +142,85 @@ function provision_tasks_extra_drush_command() {
     'bootstrap' => DRUSH_BOOTSTRAP_DRUPAL_SITE,
   );
 
+  // Two of these commands start Drupal first. A static copy has none to start,
+  // and Drush would stop them with a line about its own bootstrap level: there
+  // they run without it and say that they do not apply.
+  $root = drush_get_context('DRUSH_SELECTED_DRUPAL_ROOT');
+  if (is_string($root) && function_exists('provision_platform_is_static') && provision_platform_is_static($root)) {
+    foreach (_provision_tasks_extra_drupal_first() as $command) {
+      $items[$command]['bootstrap'] = DRUSH_BOOTSTRAP_DRUSH;
+    }
+  }
+
   return $items;
+}
+
+/**
+ * The commands here that start the site's Drupal before they run.
+ */
+function _provision_tasks_extra_drupal_first() {
+  return array('provision-update_translations', 'provision-update_uri');
+}
+
+/**
+ * Implements hook_bootstrap_candidates().
+ *
+ * This module has no bootstrap class to offer. Drush asks for them once it
+ * has selected the folder and before it looks the command up. It has built
+ * its list of commands earlier, while it read the alias and knew no folder
+ * yet, and a static copy has no phase that has the list built again. So it is
+ * dropped here, once, for the list above to know the folder: only for the two
+ * commands that need it, since a command that names no bootstrap level gets
+ * another one in a list built with the folder known. Nothing is done for any
+ * other command, or on any other platform.
+ */
+function provision_tasks_extra_bootstrap_candidates() {
+  static $dropped = FALSE;
+  $args = drush_get_arguments();
+  if ($dropped || empty($args[0]) || !in_array($args[0], _provision_tasks_extra_drupal_first(), TRUE)) {
+    return array();
+  }
+  $root = drush_get_context('DRUSH_SELECTED_DRUPAL_ROOT');
+  if (is_string($root) && function_exists('provision_platform_is_static') && provision_platform_is_static($root)) {
+    $dropped = TRUE;
+    drush_get_commands(TRUE);
+  }
+  return array();
+}
+
+/**
+ * Whether this command runs on a static copy or on the platform of the static
+ * copies, where none of the commands here has anything to do.
+ *
+ * A static copy holds plain files: no code to run, no cache, no database. The
+ * panel offers none of these tasks there; a list's bulk action can still queue
+ * one, and any of them can be typed by hand, with an alias or in the folder
+ * itself: without an alias the context is @self and has no root, and the one
+ * Drush took is asked. A server's alias has none either, and a command for a
+ * server is none of a copy's, whatever the folder it is typed in. Always FALSE
+ * with a provision that has no static copies.
+ *
+ * @param bool $drupal_first
+ *   TRUE for a command that starts the Drupal of the folder Drush took
+ *   (_provision_tasks_extra_drupal_first()): that folder is asked whatever the
+ *   alias names.
+ */
+function _provision_tasks_extra_on_static($drupal_first = FALSE) {
+  $root = d()->root;
+  if (empty($root) && ($drupal_first || d()->name === '@self')) {
+    $root = drush_get_context('DRUSH_SELECTED_DRUPAL_ROOT');
+  }
+  return is_string($root) && function_exists('provision_platform_is_static') && provision_platform_is_static($root);
+}
+
+/**
+ * What a command says where _provision_tasks_extra_on_static() holds.
+ *
+ * @param string $what
+ *   What was asked for, as the first words of the line.
+ */
+function _provision_tasks_extra_static_line($what) {
+  return dt('@what does not apply to static copies: they hold plain files, with no code to run and no database. Nothing was changed.', array('@what' => $what));
 }
 
 /**
@@ -159,6 +237,10 @@ function drush_provision_tasks_extra_provision_updates_report() {
   if ((function_exists('provision_platform_is_grav') && provision_platform_is_grav(d()))
     || (function_exists('provision_platform_is_txp') && provision_platform_is_txp(d()))) {
     drush_log(dt('Available updates ###---### not reported for this CMS.'), 'success');
+    return;
+  }
+  if (_provision_tasks_extra_on_static()) {
+    drush_log(dt('Available updates ###---### not reported for static copies: they hold plain files, with no code to update.'), 'success');
     return;
   }
   // Drush 8 answers "not supported yet by Backdrop" to pm-updatestatus.
@@ -709,6 +791,10 @@ function drush_provision_tasks_extra_provision_flush_cache() {
     drush_log(dt('Textpattern keeps no server-side cache; nothing to clear.'), 'ok');
     return;
   }
+  if (_provision_tasks_extra_on_static()) {
+    drush_log(_provision_tasks_extra_static_line(dt('Clearing caches')), 'warning');
+    return;
+  }
   if (drush_drupal_major_version(d()->root) <= 7) {
     provision_backend_invoke(d()->name, 'cache-clear all');
     provision_backend_invoke(d()->name, 'cache-clear all');
@@ -742,8 +828,8 @@ function drush_provision_tasks_extra_provision_rebuild_registry() {
   // No registry and no service container on a foreign-CMS site; the frontend
   // hides the task there, and this guard keeps a directly-invoked run honest
   // instead of misrouting through the Drupal version probe.
-  if (function_exists('provision_platform_is_foreign_cms')
-    && provision_platform_is_foreign_cms(d())) {
+  if (_provision_tasks_extra_on_static()
+    || (function_exists('provision_platform_is_foreign_cms') && provision_platform_is_foreign_cms(d()))) {
     drush_log(dt('Registry rebuild does not apply to this CMS; nothing to do.'), 'warning');
     return;
   }
@@ -779,6 +865,10 @@ function drush_provision_tasks_extra_provision_rebuild_registry() {
  */
 function drush_provision_tasks_extra_provision_run_cron() {
   drush_errors_on();
+  if (_provision_tasks_extra_on_static()) {
+    drush_log(_provision_tasks_extra_static_line(dt('Running cron')), 'warning');
+    return;
+  }
   provision_backend_invoke(d()->name, 'core-cron');
   drush_log(dt('Drush core-cron task completed'));
 }
@@ -844,6 +934,10 @@ function drush_provision_tasks_extra_provision_update() {
  */
 function drush_provision_tasks_extra_provision_site_local_updatedb() {
   drush_errors_on();
+  if (_provision_tasks_extra_on_static()) {
+    drush_log(_provision_tasks_extra_static_line(dt('Running database updates')), 'warning');
+    return;
+  }
   if (drush_drupal_major_version(d()->root) < 10) {
     drush_log(dt('Not a Drupal 10+ site; Aegir Drush 8 updatedb applies (provision-update)'), 'warning');
     return;
@@ -867,6 +961,10 @@ function drush_provision_tasks_extra_provision_site_local_updatedb() {
  */
 function drush_provision_tasks_extra_provision_update_translations() {
   drush_errors_on();
+  if (_provision_tasks_extra_on_static(TRUE)) {
+    drush_log(_provision_tasks_extra_static_line(dt('Updating translations')), 'warning');
+    return;
+  }
   if (drush_drupal_major_version(d()->root) >= 8) {
     provision_backend_invoke(d()->name, 'locale-check');
     drush_log(dt('Drush locale-check task completed'));
@@ -894,7 +992,8 @@ function drush_provision_tasks_extra_provision_update_pre_validate() {
   if (function_exists('provision_platform_is_backdrop') && provision_platform_is_backdrop(d())) {
     return drush_set_error('PROVISION_UPDATE_NOT_DRUPAL', dt('This is a Backdrop site: provision-update runs Drupal database updates and writes a Drupal settings.php. Nothing was changed.'));
   }
-  if (function_exists('provision_platform_is_foreign_cms') && provision_platform_is_foreign_cms(d())) {
+  if (_provision_tasks_extra_on_static()
+    || (function_exists('provision_platform_is_foreign_cms') && provision_platform_is_foreign_cms(d()))) {
     return drush_set_error('PROVISION_UPDATE_NOT_DRUPAL', dt('This site does not run Drupal: provision-update runs Drupal database updates and writes a Drupal settings.php. Nothing was changed.'));
   }
 
@@ -1004,8 +1103,23 @@ function drush_provision_tasks_extra_post_provision_update() {
  */
 function drush_provision_tasks_extra_provision_flush_drush_cache() {
   drush_errors_on();
+  if (_provision_tasks_extra_on_static()) {
+    drush_log(_provision_tasks_extra_static_line(dt('Clearing the Drush cache')), 'warning');
+    return;
+  }
   provision_backend_invoke(d()->name, 'cache-clear drush');
   drush_log(dt('Drush cache on the server cleared'));
+}
+
+/**
+ * Implements drush_hook_COMMAND_validate() for provision-update_uri.
+ *
+ * Before the command, which cannot be called without its two names.
+ */
+function drush_provision_tasks_extra_provision_update_uri_validate() {
+  if (_provision_tasks_extra_on_static(TRUE)) {
+    return drush_set_error('PROVISION_UPDATE_URI_STATIC_COPY', _provision_tasks_extra_static_line(dt('Changing the name in a site\'s database')));
+  }
 }
 
 /**
@@ -1026,6 +1140,10 @@ function drush_provision_tasks_extra_provision_update_uri($old_uri, $new_uri) {
  * Implements the provision-features_revert_all command.
  */
 function drush_provision_tasks_extra_provision_features_revert_all() {
+  if (_provision_tasks_extra_on_static()) {
+    drush_log(_provision_tasks_extra_static_line(dt('Reverting Features')), 'warning');
+    return;
+  }
   $drush_alias = d()->name;
   $features = trim(drush_get_option('features', ''));
   $options = "-y";
@@ -1045,6 +1163,18 @@ function drush_provision_tasks_extra_provision_features_revert_all() {
   }
   else {
     provision_process("drush {$drush_alias} features-revert-all {$options}", NULL, dt('Revert all Features'));
+  }
+}
+
+/**
+ * Implements drush_hook_COMMAND_validate() for provision-features_update_all.
+ *
+ * Refused here and not in the command: another module runs Git in the
+ * platform's folder after a command that ended well.
+ */
+function drush_provision_tasks_extra_provision_features_update_all_validate() {
+  if (_provision_tasks_extra_on_static()) {
+    return drush_set_error('PROVISION_FEATURES_STATIC_COPY', _provision_tasks_extra_static_line(dt('Updating Features')));
   }
 }
 
@@ -1609,6 +1739,9 @@ function _provision_tasks_extra_upgrade_plan() {
   if (!is_object($site) || $site->type !== 'site' || empty($site->uri)) {
     return 'this is not a site';
   }
+  if (_provision_tasks_extra_on_static()) {
+    return 'an Upgrade does not apply to a static copy, which holds plain files and no code';
+  }
   $uri = strtolower(ltrim((string) $site->uri, '@'));
   $opt = array();
   foreach (array('upgrade_target', 'upgrade_target_nid', 'upgrade_source_nid', 'upgrade_db_nid', 'upgrade_task_nid', 'upgrade_copy') as $name) {
@@ -1928,6 +2061,9 @@ function _provision_tasks_extra_upgrade_build_plan() {
   $site = d();
   if (!is_object($site) || $site->type !== 'site' || empty($site->uri)) {
     return 'this is not a site';
+  }
+  if (_provision_tasks_extra_on_static()) {
+    return 'an Upgrade does not apply to a static copy, which holds plain files and no code';
   }
   $uri = strtolower(ltrim((string) $site->uri, '@'));
   $opt = array();
@@ -3164,6 +3300,9 @@ function _provision_tasks_extra_return_plan() {
   if (!is_object($site) || $site->type !== 'site' || empty($site->uri)) {
     return 'this is not a site';
   }
+  if (_provision_tasks_extra_on_static()) {
+    return 'Go back does not apply to a static copy, which holds plain files and no code';
+  }
   $uri = strtolower(ltrim((string) $site->uri, '@'));
   $opt = array();
   foreach (array('return_domain', 'return_copy', 'return_aside', 'return_new', 'return_new_nid', 'return_old', 'return_old_nid', 'return_new_db_nid', 'return_old_db_nid', 'return_task_nid') as $name) {
@@ -3733,6 +3872,9 @@ function _provision_tasks_extra_successor_plan($source = NULL) {
   }
   if (!is_object($source) || $source->type !== 'platform' || empty($source->root)) {
     return 'this task runs on a platform';
+  }
+  if (function_exists('provision_platform_is_static') && provision_platform_is_static($source)) {
+    return 'Build newer version does not apply to the platform of the static copies, which holds plain files and no code';
   }
   $opt = array();
   foreach (array('successor_context', 'successor_nid', 'successor_path', 'successor_root', 'successor_source_path', 'successor_task_nid') as $name) {

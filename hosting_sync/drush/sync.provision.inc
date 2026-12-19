@@ -19,6 +19,14 @@ function _drush_provision_sync_validate_alias($alias) {
     $result_arr = json_decode($result['output'], $assoc = TRUE);
 
     if ($result['error_status'] === DRUSH_SUCCESS && !empty($result_arr[trim($alias, '@')]['uri'])) {
+      // A static copy has no database and no code. The name can come from the
+      // dialog's own field for an alias, and the command empties the
+      // destination's database before it reads the source's.
+      $record = $result_arr[trim($alias, '@')];
+      if (!empty($record['root']) && empty($record['remote-host'])
+        && function_exists('provision_platform_is_static') && provision_platform_is_static($record['root'])) {
+        return drush_set_error('PROVISION_SYNC_STATIC_COPY', dt('Sync does not apply to @alias: it is a static copy, which holds plain files and has no database. Nothing was changed.', array('@alias' => $alias)));
+      }
       return TRUE;
     }
 

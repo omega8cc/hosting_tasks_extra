@@ -24,6 +24,17 @@ function provision_change_site_password_drush_command() {
 function drush_provision_change_site_password() {
   drush_errors_on();
 
+  // A static copy has no database. The panel does not offer this task there;
+  // it can still be typed by hand, with an alias or in the folder itself.
+  $root = d()->root;
+  if (empty($root) && d()->name === '@self') {
+    $root = drush_get_context('DRUSH_SELECTED_DRUPAL_ROOT');
+  }
+  if (is_string($root) && function_exists('provision_platform_is_static') && provision_platform_is_static($root)) {
+    drush_log(dt('Changing the database password does not apply to static copies: they hold plain files, with no code to run and no database. Nothing was changed.'), 'warning');
+    return;
+  }
+
   if (d()->type === 'site') {
     // There's a delay between password change and verification, so put the site
     // into maintenance mode first just to be safe.

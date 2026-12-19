@@ -7,6 +7,12 @@
  * Implements drush_HOOK_post_COMMAND().
  */
 function drush_zz_fix_permissions_post_provision_verify() {
+  // The static copies and their platform keep the modes their own tasks
+  // set: the fixer below knows the folders of a Drupal, Backdrop, Grav or
+  // Textpattern platform or site, and refuses these as none of them.
+  if (function_exists('provision_platform_is_static') && provision_platform_is_static(d())) {
+    return TRUE;
+  }
   if (d()->type === 'platform') {
     $success = drush_shell_exec("sudo --non-interactive /usr/local/bin/fix-drupal-platform-permissions.sh --root=%s", d()->root);
   }
