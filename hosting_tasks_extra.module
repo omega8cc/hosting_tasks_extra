@@ -2405,17 +2405,33 @@ function hosting_tasks_extra_drupal_upgrade_all_why($platform, $account, $except
  * Why the panel takes no Upgrade all sites now, or ''.
  */
 function hosting_tasks_extra_drupal_upgrade_all_refusal() {
-  if (function_exists('hosting_panel_is_moving') && hosting_panel_is_moving()) {
-    return 'the control panel is moving to its new version; start again in a few minutes';
+  if (function_exists('hosting_panel_write_refusal')) {
+    $why = hosting_panel_write_refusal();
   }
-  // A standby copy of a server takes no writes of its own.
-  if (db_driver() === 'mysql' && (int) db_query('SELECT @@global.read_only')->fetchField() === 1) {
-    return 'this server is a standby copy, where sites are not changed';
+  // A hosting release without the shared check: the same three, in its order.
+  elseif (function_exists('hosting_panel_is_moving') && hosting_panel_is_moving()) {
+    $why = 'moving';
   }
-  if (variable_get('maintenance_mode', 0)) {
-    return 'the control panel is in maintenance mode';
+  elseif (db_driver() === 'mysql' && (int) db_query('SELECT @@global.read_only')->fetchField() === 1) {
+    $why = 'standby';
   }
-  return '';
+  else {
+    $why = variable_get('maintenance_mode', 0) ? 'maintenance' : '';
+  }
+  switch ($why) {
+    case '':
+      return '';
+
+    case 'moving':
+      return 'the control panel is moving to its new version; start again in a few minutes';
+
+    case 'standby':
+      return 'this server is a standby copy, where sites are not changed';
+
+    case 'maintenance':
+      return 'the control panel is in maintenance mode';
+  }
+  return 'the control panel takes no changes now';
 }
 
 /**
