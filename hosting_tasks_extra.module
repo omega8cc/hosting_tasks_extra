@@ -3040,9 +3040,40 @@ function hosting_tasks_extra_drupal_upgrade_all_line($platform) {
       '@said' => ($said !== '') ? $said : t('its build ended without a result.'),
     ));
   }
+  $run = hosting_tasks_extra_drupal_upgrade_all_counts($platform->nid);
+  if (!$run) {
+    return '';
+  }
+  $said = array();
+  foreach ($run['counts'] as $what => $n) {
+    if ($n || $what === 'upgraded') {
+      $said[] = $n . ' ' . $what;
+    }
+  }
+  // t()'s output, escaped already.
+  if ($run['open']) {
+    return t('Upgrading all sites (started @when): @counts.', array('@when' => format_date($run['time'], 'custom', 'j M H:i'), '@counts' => implode(', ', $said)));
+  }
+  $text = t('The last Upgrade all sites (@when): @counts.', array('@when' => format_date($run['time'], 'custom', 'j M'), '@counts' => implode(', ', $said)));
+  if ($platform->platform_status == HOSTING_PLATFORM_LOCKED) {
+    $text .= ' ' . t('This platform stays locked.');
+  }
+  return $text;
+}
+
+/**
+ * The newest Upgrade all sites run of a platform, counted.
+ *
+ * @return array|false
+ *   'time' it was queued, 'open' while it is under way, and 'counts': how many
+ *   sites are upgraded, running, waiting, failed and not started. FALSE for a
+ *   platform without a run.
+ */
+function hosting_tasks_extra_drupal_upgrade_all_counts($platform_nid) {
+  $facts = hosting_tasks_extra_drupal_upgrade_all_facts($platform_nid);
   $parts = ($facts['run_token'] !== '') ? hosting_tasks_extra_drupal_upgrade_all_token($facts['run_token']) : FALSE;
   if (!$facts['run'] || !$parts) {
-    return '';
+    return FALSE;
   }
   $counts = array('upgraded' => 0, 'running' => 0, 'waiting' => 0, 'failed' => 0, 'not started' => 0);
   $open = in_array($facts['run_status'], array(HOSTING_TASK_QUEUED, HOSTING_TASK_PROCESSING));
@@ -3065,21 +3096,7 @@ function hosting_tasks_extra_drupal_upgrade_all_line($platform) {
       $counts['failed']++;
     }
   }
-  $said = array();
-  foreach ($counts as $what => $n) {
-    if ($n || $what === 'upgraded') {
-      $said[] = $n . ' ' . $what;
-    }
-  }
-  // t()'s output, escaped already.
-  if ($open) {
-    return t('Upgrading all sites (started @when): @counts.', array('@when' => format_date($parts['time'], 'custom', 'j M H:i'), '@counts' => implode(', ', $said)));
-  }
-  $text = t('The last Upgrade all sites (@when): @counts.', array('@when' => format_date($parts['time'], 'custom', 'j M'), '@counts' => implode(', ', $said)));
-  if ($platform->platform_status == HOSTING_PLATFORM_LOCKED) {
-    $text .= ' ' . t('This platform stays locked.');
-  }
-  return $text;
+  return array('time' => $parts['time'], 'open' => $open, 'counts' => $counts);
 }
 
 /**
@@ -4739,13 +4756,64 @@ function hosting_task_platform_successor_form_validate($form, &$form_state) {
  *   Markup, '' for none.
  */
 function hosting_tasks_extra_platform_successor_line($platform) {
+  $family = hosting_tasks_extra_platform_successor_family($platform);
+  $items = array();
+  $from = $family['from'];
+  if ($from) {
+    $link = l($from->platform->title, 'node/' . $from->platform->nid);
+    $words = array(
+      '!link' => $link,
+      '@date' => format_date($from->time, 'custom', 'Y-m-d'),
+      '@kind' => hosting_tasks_extra_platform_successor_kind($from->platform, $platform),
+    );
+    if (!$from->row) {
+      $items[] = t('Built from !link on @date: @kind.', $words);
+    }
+    else {
+      // A site is named only to a viewer who may see it: the build is
+      // offered to every client of the platform it came from.
+      $site = $from->row->site ? node_load($from->row->site) : FALSE;
+      $words['!task'] = t('Build newer version');
+      if ($from->row->site) {
+        $words['!task'] = (is_object($site) && node_access('view', $site)) ? t('the Upgrade of !site', array('!site' => l($site->title, 'node/' . $site->nid))) : t('an Upgrade');
+      }
+      // A build from the lock of the platform it came from says so.
+      $mode = db_query("SELECT value FROM {hosting_task_arguments} WHERE vid = :vid AND name = :name", array(
+        ':vid' => (int) $from->row->vid,
+        ':name' => $from->row->site ? 'build_mode' : 'mode',
+      ))->fetchField();
+      if ($mode === 'lock') {
+        $words['!link'] = t('the composer.lock of !platform', array('!platform' => $link));
+      }
+      $items[] = t('Built by !task from !link on @date: @kind.', $words);
+    }
+  }
+  foreach ($family['built'] as $built) {
+    $items[] = t('!link built on @date: @kind.', array(
+      '!link' => l($built->platform->title, 'node/' . $built->platform->nid),
+      '@date' => format_date($built->time, 'custom', 'Y-m-d'),
+      '@kind' => hosting_tasks_extra_platform_successor_kind($platform, $built->platform),
+    ));
+  }
+  return implode('<br />', $items);
+}
+
+/**
+ * The platform a platform was built from, and the builds kept of the last
+ * three made from it.
+ *
+ * @return array
+ *   'from': FALSE, or an object with 'platform' (its node), 'time' and 'row',
+ *   the run that built it, or FALSE when that is gone with its site.
+ *   'built': objects with 'platform' and 'time', the newest first.
+ */
+function hosting_tasks_extra_platform_successor_family($platform) {
+  $family = array('from' => FALSE, 'built' => array());
   if (!hosting_tasks_extra_successor_include()) {
-    return '';
+    return $family;
   }
   $ended = array(HOSTING_TASK_SUCCESS, HOSTING_TASK_WARNING, HOSTING_TASK_ERROR);
   $kept = array(HOSTING_TASK_SUCCESS, HOSTING_TASK_WARNING);
-  $items = array();
-  $named = FALSE;
   foreach (hosting_tasks_extra_platform_successor_runs(0, $ended, $platform->nid) as $row) {
     // Build newer version's own row as it always was: by its status.
     if ($row->site ? !hosting_tasks_extra_platform_successor_row_kept($row) : !in_array((int) $row->task_status, $kept, TRUE)) {
@@ -4753,42 +4821,19 @@ function hosting_tasks_extra_platform_successor_line($platform) {
     }
     $from = node_load($row->rid);
     if (is_object($from)) {
-      // A site is named only to a viewer who may see it: the build is
-      // offered to every client of the platform it came from.
-      $site = $row->site ? node_load($row->site) : FALSE;
-      $task_words = t('Build newer version');
-      if ($row->site) {
-        $task_words = (is_object($site) && node_access('view', $site)) ? t('the Upgrade of !site', array('!site' => l($site->title, 'node/' . $site->nid))) : t('an Upgrade');
-      }
-      // A build from the lock of the platform it came from says so.
-      $mode = db_query("SELECT value FROM {hosting_task_arguments} WHERE vid = :vid AND name = :name", array(
-        ':vid' => (int) $row->vid,
-        ':name' => $row->site ? 'build_mode' : 'mode',
-      ))->fetchField();
-      $link = l($from->title, 'node/' . $from->nid);
-      $items[] = t('Built by !task from !link on @date: @kind.', array(
-        '!task' => $task_words,
-        '!link' => ($mode === 'lock') ? t('the composer.lock of !platform', array('!platform' => $link)) : $link,
-        '@date' => format_date($row->executed ? $row->executed : $row->created, 'custom', 'Y-m-d'),
-        '@kind' => hosting_tasks_extra_platform_successor_kind($from, $platform),
-      ));
-      $named = TRUE;
+      $family['from'] = (object) array('platform' => $from, 'time' => $row->executed ? $row->executed : $row->created, 'row' => $row);
     }
     break;
   }
   // A row gone with its site: the build's own first Verify keeps where it
   // came from.
-  if (!$named && (int) $platform->platform_status === HOSTING_PLATFORM_ENABLED) {
+  if (!$family['from'] && (int) $platform->platform_status === HOSTING_PLATFORM_ENABLED) {
     $verify = db_query_range("SELECT f.value AS rid, t.executed FROM {hosting_task} t INNER JOIN {node} n ON n.vid = t.vid
         INNER JOIN {hosting_task_arguments} f ON f.vid = t.vid AND f.name = 'successor_from'
       WHERE t.rid = :rid AND t.task_type = 'verify' ORDER BY t.nid ASC", 0, 1, array(':rid' => (int) $platform->nid))->fetchObject();
     $from = $verify ? node_load((int) $verify->rid) : FALSE;
     if (is_object($from) && $from->type == 'platform') {
-      $items[] = t('Built from !link on @date: @kind.', array(
-        '!link' => l($from->title, 'node/' . $from->nid),
-        '@date' => format_date($verify->executed, 'custom', 'Y-m-d'),
-        '@kind' => hosting_tasks_extra_platform_successor_kind($from, $platform),
-      ));
+      $family['from'] = (object) array('platform' => $from, 'time' => $verify->executed, 'row' => FALSE);
     }
   }
   $n = 0;
@@ -4806,14 +4851,10 @@ function hosting_tasks_extra_platform_successor_line($platform) {
     }
     $built = node_load((int) $row->successor);
     if (is_object($built)) {
-      $items[] = t('!link built on @date: @kind.', array(
-        '!link' => l($built->title, 'node/' . $built->nid),
-        '@date' => format_date($row->executed ? $row->executed : $row->created, 'custom', 'Y-m-d'),
-        '@kind' => hosting_tasks_extra_platform_successor_kind($platform, $built),
-      ));
+      $family['built'][] = (object) array('platform' => $built, 'time' => $row->executed ? $row->executed : $row->created);
     }
   }
-  return implode('<br />', $items);
+  return $family;
 }
 
 /**
