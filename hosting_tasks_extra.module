@@ -839,14 +839,22 @@ function hosting_tasks_extra_drupal_upgrade_targets($site, $account, $reset = FA
   $found = &drupal_static(__FUNCTION__, array());
   $key = (int) $site->nid . ':' . (int) $account->uid;
   if ($reset) {
-    drupal_static_reset('hosting_tasks_extra_drupal_upgrade_lock');
-    drupal_static_reset('hosting_tasks_extra_drupal_upgrade_report');
+    hosting_tasks_extra_drupal_upgrade_forget();
     unset($found[$key]);
   }
   if (!isset($found[$key])) {
     $found[$key] = _hosting_tasks_extra_drupal_upgrade_targets($site, $account);
   }
   return $found[$key];
+}
+
+/**
+ * Has what the sites of one request are judged by read again.
+ */
+function hosting_tasks_extra_drupal_upgrade_forget() {
+  foreach (array('lock', 'report', 'instances', 'judged') as $what) {
+    drupal_static_reset('hosting_tasks_extra_drupal_upgrade_' . $what);
+  }
 }
 
 /**
@@ -924,17 +932,17 @@ function _hosting_tasks_extra_drupal_upgrade_targets($site, $account) {
   $profile = node_load($site->profile);
   // Every codebase carries core's own profiles, so they tell no two apart.
   $core_profile = !is_object($profile) || empty($profile->short_name) || in_array($profile->short_name, array('standard', 'minimal', 'testing', 'demo_umami'), TRUE);
-  $own = hosting_tasks_extra_platform_own();
-  $instances = hosting_package_instances_load(array('r.type' => 'platform', 'n.nid' => $site->profile, 'h.status' => HOSTING_PLATFORM_ENABLED) + $own);
-  if (is_object($profile) && !empty($profile->short_name)) {
-    $instances += hosting_package_instances_load(array('r.type' => 'platform', 'p.old_short_name' => $profile->short_name, 'h.status' => HOSTING_PLATFORM_ENABLED) + $own);
-  }
+  $instances = hosting_tasks_extra_drupal_upgrade_instances($site->profile, $profile);
   $allowed = ($account->uid == 1) ? NULL : _hosting_get_allowed_platforms($account->uid);
   // A platform the site was upgraded away from takes no Migrate of it back
   // (hosting_tasks_extra_drupal_upgrade_migrate_start()), whatever release it
   // carries now: the Upgrade's own move would be refused there.
   $left = hosting_tasks_extra_drupal_upgrade_left_platforms($site);
   $leftover = NULL;
+  // What one platform is judged by is the same for every site of this one that
+  // has the same packages and the same list: judged once for them all.
+  $judged = &drupal_static('hosting_tasks_extra_drupal_upgrade_judged', array());
+  $same = hosting_tasks_extra_drupal_upgrade_signature($site, $site_modes);
   foreach ($instances as $instance) {
     $nid = (int) $instance->rid;
     if ($nid == $site->platform || isset($out['targets'][$nid])) {
@@ -950,7 +958,10 @@ function _hosting_tasks_extra_drupal_upgrade_targets($site, $account) {
     if (hosting_tasks_extra_platform_is_foreign($nid)) {
       continue;
     }
-    $entry = _hosting_tasks_extra_drupal_upgrade_target($site, $platform, $source_root, $release, $modules, $platform_modes, $site_modes, $target, $instance, $core_profile);
+    if (!isset($judged[$same][$instance->iid])) {
+      $judged[$same][$instance->iid] = _hosting_tasks_extra_drupal_upgrade_target($site, $platform, $source_root, $release, $modules, $platform_modes, $site_modes, $target, $instance, $core_profile);
+    }
+    $entry = $judged[$same][$instance->iid];
     // Only one that would be offered as a newer version is said to be left:
     // an older one is not shown at all.
     if ($entry['listed'] && in_array($nid, $left)) {
@@ -1012,7 +1023,54 @@ function _hosting_tasks_extra_drupal_upgrade_targets($site, $account) {
 }
 
 /**
+ * The enabled platforms that carry an install profile, by its instance there.
+ *
+ * As the Migrate form finds them, also under the name the profile had before.
+ */
+function hosting_tasks_extra_drupal_upgrade_instances($profile_nid, $profile) {
+  $found = &drupal_static(__FUNCTION__, array());
+  if (!isset($found[$profile_nid])) {
+    $own = hosting_tasks_extra_platform_own();
+    $instances = hosting_package_instances_load(array('r.type' => 'platform', 'n.nid' => $profile_nid, 'h.status' => HOSTING_PLATFORM_ENABLED) + $own);
+    if (is_object($profile) && !empty($profile->short_name)) {
+      $instances += hosting_package_instances_load(array('r.type' => 'platform', 'p.old_short_name' => $profile->short_name, 'h.status' => HOSTING_PLATFORM_ENABLED) + $own);
+    }
+    $found[$profile_nid] = $instances;
+  }
+  return $found[$profile_nid];
+}
+
+/**
+ * A text that two sites of one platform share when every platform is judged
+ * alike for both: _hosting_tasks_extra_drupal_upgrade_target() reads nothing
+ * of a site but what is in it.
+ *
+ * @param array $site_modes
+ *   The site's own list.
+ */
+function hosting_tasks_extra_drupal_upgrade_signature($site, $site_modes) {
+  // Its packages: the rows its modules and the comparison are read from.
+  $packages = db_query("SELECT COUNT(iid) AS n, SUM(CRC32(CONCAT_WS(':', platform, package_id, version_code, schema_version, status, filename))) AS a,
+      BIT_XOR(CAST(CONV(LEFT(MD5(CONCAT_WS(':', platform, package_id, version_code, schema_version, status, filename)), 16), 16, 10) AS UNSIGNED)) AS b
+    FROM {hosting_package_instance} WHERE rid = :rid AND platform IN (:platforms)", array(
+      ':rid' => (int) $site->nid,
+      ':platforms' => array(0, -1, (int) $site->platform),
+    ))->fetchAssoc();
+  // Of the list's file the name alone is ever said, and no site is in it.
+  if (isset($site_modes['file'])) {
+    $site_modes['file'] = basename($site_modes['file']);
+  }
+  // A site whose number a profile's instance carries as well is judged alone.
+  $alone = function_exists('hosting_package_ref_ambiguous') ? (string) hosting_package_ref_ambiguous($site->nid, 'site') : (string) $site->nid;
+  return md5(serialize(array((int) $site->platform, (int) $site->profile, $packages, $site_modes, $alone === '' ? '' : $alone . $site->nid)));
+}
+
+/**
  * Judges one platform as a target for a site: rules 4 to 10.
+ *
+ * The answer is used for every site with the same
+ * hosting_tasks_extra_drupal_upgrade_signature(): what is new here and differs
+ * from site to site has to go into that, or into the caller.
  */
 function _hosting_tasks_extra_drupal_upgrade_target($site, $platform, $source_root, $release, $modules, $platform_modes, $site_modes, $target, $instance, $core_profile) {
   $entry = array(
@@ -2536,12 +2594,10 @@ function hosting_tasks_extra_drupal_upgrade_all_judge($platform, $account) {
     ))->fetchCol();
   // Read once for all the sites, fresh.
   drupal_static_reset('hosting_tasks_extra_drupal_upgrade_targets');
-  drupal_static_reset('hosting_tasks_extra_drupal_upgrade_lock');
-  drupal_static_reset('hosting_tasks_extra_drupal_upgrade_report');
+  hosting_tasks_extra_drupal_upgrade_forget();
   $sites = array();
-  foreach ($nids as $nid) {
-    $site = node_load($nid, NULL, TRUE);
-    if (!is_object($site) || $site->type != 'site') {
+  foreach ($nids ? node_load_multiple($nids, array(), TRUE) : array() as $nid => $site) {
+    if ($site->type != 'site') {
       continue;
     }
     if (!node_access('view', $site, $account)) {
@@ -3435,8 +3491,7 @@ function hosting_tasks_extra_upgrade_due_lines($file = '/data/conf/drupal-suppor
     ))->fetchCol();
   // Read once for all the sites, fresh.
   drupal_static_reset('hosting_tasks_extra_drupal_upgrade_targets');
-  drupal_static_reset('hosting_tasks_extra_drupal_upgrade_lock');
-  drupal_static_reset('hosting_tasks_extra_drupal_upgrade_report');
+  hosting_tasks_extra_drupal_upgrade_forget();
   $lines = array();
   foreach ($nids as $nid) {
     $site = node_load($nid);
