@@ -2625,9 +2625,15 @@ function hosting_tasks_extra_drupal_upgrade_all_judge($platform, $account) {
       }
     }
   }
+  // Whether a task of a site waits or runs is the site's alone, whatever the
+  // platform.
+  $busy = array();
+  foreach ($out['targets'] ? $sites : array() as $nid => $site) {
+    $busy[$nid] = hosting_tasks_extra_drupal_upgrade_busy($nid);
+  }
   foreach (array_keys($out['targets']) as $target_nid) {
     foreach ($sites as $nid => $site) {
-      $verdict = _hosting_tasks_extra_drupal_upgrade_all_verdict($site, $account, $target_nid, isset($out['copy'][$nid]));
+      $verdict = _hosting_tasks_extra_drupal_upgrade_all_verdict($site, $account, $target_nid, isset($out['copy'][$nid]), $busy[$nid]);
       $out['targets'][$target_nid]['verdicts'][$nid] = $verdict;
       if ($verdict['ready']) {
         $out['targets'][$target_nid]['ready']++;
@@ -2640,10 +2646,14 @@ function hosting_tasks_extra_drupal_upgrade_all_judge($platform, $account) {
 /**
  * One site against one platform, as the dialog shows it.
  *
+ * @param string $busy
+ *   What hosting_tasks_extra_drupal_upgrade_busy() says of the site, where the
+ *   caller has asked already.
+ *
  * @return array
  *   'ready', 'text' (for the table) and 'why' (why it is left out, or '').
  */
-function _hosting_tasks_extra_drupal_upgrade_all_verdict($site, $account, $target_nid, $copy) {
+function _hosting_tasks_extra_drupal_upgrade_all_verdict($site, $account, $target_nid, $copy, $busy = NULL) {
   if ($copy) {
     return array('ready' => FALSE, 'text' => t('A way-back copy'), 'why' => 'a way-back copy');
   }
@@ -2658,7 +2668,7 @@ function _hosting_tasks_extra_drupal_upgrade_all_verdict($site, $account, $targe
     }
     return array('ready' => FALSE, 'text' => t('Not ready: @why', array('@why' => $entry['why'])), 'why' => 'not ready: ' . $entry['why']);
   }
-  $busy = hosting_tasks_extra_drupal_upgrade_busy($site->nid);
+  $busy = isset($busy) ? $busy : hosting_tasks_extra_drupal_upgrade_busy($site->nid);
   if ($busy !== '') {
     return array('ready' => FALSE, 'text' => t('Busy: a @type task is waiting or running', array('@type' => $busy)), 'why' => 'busy: a ' . $busy . ' task is waiting or running');
   }
@@ -2955,7 +2965,11 @@ function hosting_tasks_extra_drupal_upgrade_all_enqueue_locked($platform_nid, $t
     return $out;
   }
   $out = _hosting_tasks_extra_drupal_upgrade_all_enqueue((int) $platform_nid, (int) $target_nid, $account, $out, $queued_by, $except);
-  lock_release($name);
+  // Inside the caller's transaction nobody else sees these rows yet, and would
+  // judge the platform as if there were none: held until the request ends.
+  if (!Database::getConnection()->inTransaction()) {
+    lock_release($name);
+  }
   return $out;
 }
 
@@ -3010,6 +3024,17 @@ function _hosting_tasks_extra_drupal_upgrade_all_enqueue($platform_nid, $target_
   if (!$ready) {
     $out['why'] = 'no site here is ready for that platform';
     return $out;
+  }
+  // "Migrate Sites" queues for one site after the other and sees none of these
+  // rows until they are all there. Its lock on each site keeps it away, and
+  // what it has queued since the sites were judged ends this.
+  foreach ($ready as $nid) {
+    $held = lock_acquire('hosting_migrate:' . $nid, 120.0) && lock_acquire('hosting_migrate:' . $nid, 120.0);
+    if (!$held || hosting_tasks_extra_drupal_upgrade_busy($nid) !== '') {
+      $out['refused'] = array();
+      $out['why'] = 'a task of ' . $judged['sites'][$nid] . ' is being queued as well; look again in a minute';
+      return $out;
+    }
   }
   $transaction = db_transaction();
   try {
