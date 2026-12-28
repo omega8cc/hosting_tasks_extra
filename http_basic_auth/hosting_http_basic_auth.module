@@ -12,7 +12,7 @@ function hosting_http_basic_auth_form_alter(&$form, $form_state, $form_id) {
       '#title' => t('HTTP Basic Authentication'),
       '#collapsed' => TRUE,
       '#collapsible' => TRUE,
-      '#description' => t('Specify a password to ensure that only people that know the specifed username and password can access the site.'),
+      '#description' => t('Specify a password to ensure that only people that know the specified username and password can access the site. On a domain that carries other sites in its subdirectories the password covers them too, unless one has a password of its own: that site then asks for its own username and password only.'),
     );
 
     $form['http_basic_auth']['http_basic_auth_username'] = array(
@@ -143,6 +143,17 @@ function hosting_http_basic_auth_node_delete($node) {
  */
 function hosting_http_basic_auth_node_validate($node) {
   if ($node->type == 'site') {
+    // The panel and the backend read these two words as no value at all: the
+    // site would be saved without a password and stay open.
+    $labels = array(
+      'http_basic_auth_username' => t('username'),
+      'http_basic_auth_password' => t('password'),
+    );
+    foreach ($labels as $field => $label) {
+      if (isset($node->$field) && in_array((string) $node->$field, array('0', 'null'), TRUE)) {
+        form_set_error($field, t('The @label may not be "0" or "null": the control panel reads either as no @label, and the site would stay open.', array('@label' => $label)));
+      }
+    }
     if (!empty($node->http_basic_auth_username) && empty($node->http_basic_auth_password)) {
       form_set_error('http_basic_auth_password', t('You must specify a password for the HTTP basic authentication.'));
     }
@@ -177,6 +188,84 @@ function hosting_http_basic_auth_node_validate($node) {
       form_set_error('http_basic_auth_message', t('The message may not be "off".'));
     }
   }
+}
+
+/**
+ * The enabled sites whose rendered files a change of the password lines alters.
+ *
+ * Those with a password and a .nodns. alias or an address in a subdirectory,
+ * and those in a subdirectory of a domain whose own site has a password.
+ *
+ * @return array
+ *   Site node ids.
+ */
+function _hosting_http_basic_auth_wide_sites() {
+  if (!db_table_exists('hosting_site_alias')) {
+    return array();
+  }
+  $enabled = array(':enabled' => HOSTING_SITE_ENABLED);
+  $own = db_query("SELECT DISTINCT n.nid FROM {node} n
+    INNER JOIN {hosting_site} s ON s.vid = n.vid AND s.status = :enabled
+    INNER JOIN {hosting_http_basic_auth} w ON w.vid = n.vid AND w.username <> '' AND w.password <> ''
+    INNER JOIN {hosting_site_alias} a ON a.vid = n.vid
+    WHERE a.alias LIKE '%.nodns.%' OR a.alias LIKE '%/%'", $enabled)->fetchCol();
+  $under = db_query("SELECT DISTINCT n.nid FROM {node} n
+    INNER JOIN {hosting_site} s ON s.vid = n.vid AND s.status = :enabled
+    INNER JOIN {hosting_site_alias} a ON a.vid = n.vid AND a.alias LIKE '%/%'
+    INNER JOIN {node} d ON d.type = 'site' AND d.title = SUBSTRING_INDEX(a.alias, '/', 1)
+    INNER JOIN {hosting_site} ds ON ds.vid = d.vid AND ds.status = :enabled
+    INNER JOIN {hosting_http_basic_auth} w ON w.vid = d.vid AND w.username <> '' AND w.password <> ''", $enabled)->fetchCol();
+  return array_values(array_unique(array_merge($own, $under)));
+}
+
+/**
+ * Queue a Verify for each of these sites, and keep those not taken.
+ *
+ * The panel takes no task while it moves to its new version, and a refused
+ * one is lost: the sites it refused stay in a variable, and cron queues them
+ * until each is taken. Never throws, as it runs inside that move too.
+ *
+ * @param array $nids
+ *   Site node ids.
+ */
+function _hosting_http_basic_auth_queue_verify(array $nids) {
+  $left = array();
+  $moving = function_exists('hosting_panel_is_moving') && hosting_panel_is_moving();
+  foreach ($nids as $nid) {
+    $task = FALSE;
+    if (!$moving) {
+      try {
+        $task = hosting_add_task($nid, 'verify');
+      }
+      catch (Exception $e) {
+        watchdog_exception('hosting_http_basic_auth', $e);
+      }
+    }
+    if (!$task) {
+      $left[] = $nid;
+    }
+  }
+  if ($left) {
+    variable_set('hosting_http_basic_auth_verify', $left);
+  }
+  else {
+    variable_del('hosting_http_basic_auth_verify');
+  }
+}
+
+/**
+ * Implements hook_cron().
+ */
+function hosting_http_basic_auth_cron() {
+  $nids = variable_get('hosting_http_basic_auth_verify', array());
+  if (empty($nids)) {
+    return;
+  }
+  // A site deleted or disabled since then needs none: enabling it writes its
+  // files anew.
+  $nids = db_query("SELECT n.nid FROM {node} n INNER JOIN {hosting_site} s ON s.vid = n.vid
+    WHERE s.status = :enabled AND n.nid IN (:nids)", array(':enabled' => HOSTING_SITE_ENABLED, ':nids' => $nids))->fetchCol();
+  _hosting_http_basic_auth_queue_verify($nids);
 }
 
 /**

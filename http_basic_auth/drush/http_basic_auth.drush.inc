@@ -246,6 +246,196 @@ function _http_basic_auth_realm() {
 }
 
 /**
+ * The nginx lines that ask for the password kept in $path.
+ */
+function _http_basic_auth_nginx_lines($path) {
+  return array(
+    'auth_basic "' . _http_basic_auth_realm() . '";',
+    "auth_basic_user_file $path;",
+  );
+}
+
+/**
+ * The outermost blocks of an nginx config text, comments left out.
+ *
+ * @return array
+ *   One item a block: 'head', the words before its brace, and 'lines', its
+ *   directives and inner blocks as arrays of words, each with its 'level' (1
+ *   for what stands directly in the block).
+ */
+function _http_basic_auth_nginx_blocks($text) {
+  $blocks = array();
+  $words = array();
+  $level = 0;
+  // As nginx reads it: a comment and a quoted word begin only where a word
+  // does, and the brace of ${name} belongs to its word.
+  preg_match_all('/#[^\n]*+|"(?:[^"\\\\]|\\\\.)*+"|\'(?:[^\'\\\\]|\\\\.)*+\'|[;{}]|(?:\\\\.|\$\{|[^\s;{\\\\])++/s', $text, $tokens);
+  foreach ($tokens[0] as $token) {
+    if ($token[0] === '#') {
+      continue;
+    }
+    if ($token === '{') {
+      if ($level == 0) {
+        $blocks[] = array('head' => $words, 'lines' => array());
+      }
+      else {
+        $blocks[count($blocks) - 1]['lines'][] = array('level' => $level, 'words' => $words);
+      }
+      $level++;
+      $words = array();
+    }
+    elseif ($token === '}') {
+      $level = max(0, $level - 1);
+      $words = array();
+    }
+    elseif ($token === ';') {
+      if ($level > 0) {
+        $blocks[count($blocks) - 1]['lines'][] = array('level' => $level, 'words' => $words);
+      }
+      $words = array();
+    }
+    else {
+      $words[] = $token;
+    }
+  }
+  return $blocks;
+}
+
+/**
+ * The blocks of a config text that serve the site and do not ask for the
+ * password kept in $path.
+ *
+ * A block serves content when it holds a root or a fastcgi_param line: one
+ * that only redirects has neither. A location that turns the password off by
+ * itself (the scheduled cron call) is meant to.
+ *
+ * @param string $text
+ *   A rendered vhost or subdirectory conf.
+ * @param string $kind
+ *   'server' or 'location', the outermost blocks to judge.
+ * @param string $path
+ *   The site's password file.
+ *
+ * @return array
+ *   For each such block its server names, or the words of its location. One
+ *   item without names for a text in which no such block could be read.
+ */
+function _http_basic_auth_uncovered($text, $kind, $path) {
+  $uncovered = array();
+  $seen = FALSE;
+  foreach (_http_basic_auth_nginx_blocks($text) as $block) {
+    if (!isset($block['head'][0]) || $block['head'][0] !== $kind) {
+      continue;
+    }
+    $seen = TRUE;
+    $names = array_slice($block['head'], 1);
+    $serves = $asks = $off = FALSE;
+    foreach ($block['lines'] as $line) {
+      $words = $line['words'] + array('', '');
+      if ($words[0] === 'root' || $words[0] === 'fastcgi_param') {
+        $serves = TRUE;
+      }
+      if ($line['level'] > 1) {
+        continue;
+      }
+      if ($words[0] === 'server_name') {
+        $names = array_merge($names, array_slice($line['words'], 1));
+      }
+      elseif ($words[0] === 'auth_basic') {
+        $off = trim($words[1], '"\'') === 'off';
+      }
+      elseif ($words[0] === 'auth_basic_user_file') {
+        $asks = $words[1] === $path || $words[1] === '/dev/null';
+      }
+    }
+    if ($serves && !($asks && !$off) && !($off && $kind === 'location')) {
+      $uncovered[] = $names;
+    }
+  }
+  return $seen ? $uncovered : array(array());
+}
+
+/**
+ * Say which addresses of a site its password does not cover.
+ *
+ * Looks at the files the task has just written, for an enabled site with a
+ * password on an nginx web server. A warning and never an error: an error here
+ * would stop every hook after this one, and would undo a migrate, a clone or a
+ * restore, which each run a verify of their own.
+ */
+function _http_basic_auth_check() {
+  $site = d();
+  if ($site->type !== 'site' || !$site->site_enabled || !is_object($site->platform)) {
+    return;
+  }
+  $user = $site->http_basic_auth_username;
+  if (empty($user) || empty($site->http_basic_auth_password)) {
+    return;
+  }
+  $server = $site->platform->web_server;
+  $vhostd_path = is_object($server) ? (string) $server->http_vhostd_path : '';
+  if ($vhostd_path === '') {
+    drush_log(dt('The addresses the HTTP basic authentication password covers were not looked at: a pack or cluster web server has no configuration files of its own.'), 'notice');
+    return;
+  }
+  if (strpos((string) $server->http_service_type, 'nginx') === FALSE) {
+    return;
+  }
+
+  $missed = array();
+  $path = _http_basic_auth_file_path($vhostd_path, $site->uri);
+  $kept = $path === FALSE ? FALSE : @file_get_contents($path);
+  if (!is_string($kept) || strpos($kept, "$user:") !== 0) {
+    drush_log(dt('The HTTP basic authentication password of @uri is not in force: its password file is missing or names another user.', array('@uri' => $site->uri)), 'warning');
+  }
+
+  // A .nodns. alias has a server block to itself, and a subdirectory site its
+  // own locations: both print the lines only since provision has the hook for
+  // the second. With an older one neither is judged.
+  $prints = method_exists('Provision_Config_Nginx_Subdir', 'location_config');
+  $vhost = @file_get_contents($vhostd_path . '/' . $site->uri);
+  if (!is_string($vhost)) {
+    $missed[$site->uri] = $site->uri;
+  }
+  else {
+    foreach (_http_basic_auth_uncovered($vhost, 'server', $path) as $names) {
+      if (!$prints && $names && count(preg_grep('/\.nodns\./', $names)) == count($names)) {
+        continue;
+      }
+      $name = $names ? $names[0] : $site->uri;
+      $missed[$name] = $name;
+    }
+  }
+
+  if ($prints && provision_hosting_feature_enabled('subdirs')) {
+    foreach ((array) $site->aliases as $alias) {
+      $parts = explode('/', $alias, 2);
+      if (count($parts) < 2 || $parts[0] === '') {
+        continue;
+      }
+      $conf = @file_get_contents($server->http_subdird_path . '/' . $parts[0] . '/' . str_replace('/', '_', $parts[1]) . '.conf');
+      // An address provision passed over has no conf of this site: it is not
+      // served, so there is nothing to cover.
+      if (is_string($conf) && strpos($conf, '### Subdirectory site ' . $site->uri . ".\n") !== FALSE
+        && _http_basic_auth_uncovered($conf, 'location', $path)) {
+        $missed[$alias] = $alias;
+      }
+    }
+  }
+
+  foreach ($missed as $address) {
+    drush_log(dt('The HTTP basic authentication password of @uri does not cover @address: the web server configuration written for that address does not ask for it.', array('@uri' => $site->uri, '@address' => $address)), 'warning');
+  }
+}
+
+/**
+ * Implements drush_hook_post_COMMAND() for provision-verify.
+ */
+function drush_http_basic_auth_post_provision_verify() {
+  _http_basic_auth_check();
+}
+
+/**
  * Remove the password file of a site name that is being retired, deleted or
  * renamed away, unless a site vhost still serves that name. A subdirectory
  * parent's placeholder vhost carries no authentication, so it does not keep
@@ -392,9 +582,7 @@ function http_basic_auth_provision_nginx_vhost_config($uri, $data) {
     }
 
     // Now add the file to the vhost:
-    $message = _http_basic_auth_realm();
-    $lines[] = "auth_basic \"$message\";";
-    $lines[] = "auth_basic_user_file $path;";
+    $lines = _http_basic_auth_nginx_lines($path);
     $lines[] = "";
   }
   else {
@@ -402,4 +590,23 @@ function http_basic_auth_provision_nginx_vhost_config($uri, $data) {
   }
 
   return implode("\n", $lines);
+}
+
+/*
+ * Implementation of hook_provision_nginx_subdir_config()
+ *
+ * The same lines for the locations of a site that lives in a subdirectory.
+ * The file is the site's own, under its own name ($data['uri'] is the domain
+ * here), and the vhost hook above, which runs first, has written it.
+ */
+function http_basic_auth_provision_nginx_subdir_config($uri, $data) {
+  if (empty(d()->http_basic_auth_username) || empty(d()->http_basic_auth_password)) {
+    return '';
+  }
+  $path = _http_basic_auth_file_path($data['http_vhostd_path'], d()->uri);
+  if ($path === FALSE || !is_file($path)) {
+    // Fail closed, as above.
+    $path = '/dev/null';
+  }
+  return implode("\n", _http_basic_auth_nginx_lines($path));
 }
