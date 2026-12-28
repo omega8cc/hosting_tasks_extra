@@ -690,7 +690,7 @@ function hosting_tasks_extra_drupal_upgrade_all_end($task, $verified) {
           $stay++;
         }
       }
-      drush_log(dt('UPGRADE-ALL/NEXT !platform stays locked: it holds @copies and @sites still on it, which cannot be moved or cloned from the panel until it is unlocked. When the upgraded sites are checked, delete their way-back copies; Delete the platform when no site is left on it.', array(
+      drush_log(dt('UPGRADE-ALL/NEXT !platform stays locked: it holds @copies and @sites still on it. A site still on it can be moved or cloned to another platform. When the upgraded sites are checked, delete their way-back copies; Delete the platform when no site is left on it.', array(
         '!platform' => _hosting_tasks_extra_plain($title),
         '@copies' => format_plural($copies, '1 way-back copy', '@count way-back copies'),
         '@sites' => format_plural($stay, '1 site', '@count sites'),

@@ -2792,7 +2792,7 @@ function hosting_task_drupal_upgrade_all_form($node) {
   $platform = check_plain($node->title);
   $form['what'] = array(
     '#markup' => '<p>' . t('Sites are upgraded one at a time, each exactly like the Upgrade button on a site page. If one site does not upgrade, the sites after it are not started and stay as they are.') . '</p>'
-      . '<p>' . t('!platform is locked first, so no new sites are created on it; until it is unlocked, sites still on it cannot be moved or cloned from the panel.', array('!platform' => $platform)) . '</p>'
+      . '<p>' . t('!platform is locked first, so no new sites are created on it. Sites still on it can be moved or cloned to another platform.', array('!platform' => $platform)) . '</p>'
       . '<p><strong>' . t('Do not queue a backup, copy or move of these sites while they are upgraded:') . '</strong> ' . t('a site with one waiting is not upgraded, and the sites after it are not started.') . '</p>',
     '#weight' => 50,
   );
