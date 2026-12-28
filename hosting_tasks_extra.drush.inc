@@ -1110,10 +1110,12 @@ function hosting_tasks_extra_drupal_upgrade_return_civicrm($site, $copy, $record
   }
   $names = hosting_civicrm_cron_interval_options();
   $before = (int) $record['return_civicrm_cron'];
-  drush_log(dt("GOBACK/CIVICRM CiviCRM's scheduled jobs are switched off on !domain. Its database is the one from the time of the upgrade!when: a mailing sent since then may still be scheduled in it, and would be sent again. Look at the scheduled mailings in CiviCRM first, then switch the jobs on in the site's form (Edit, CiviCRM cron interval), which said \"!before\" until now.", array(
+  drush_log(dt("GOBACK/CIVICRM CiviCRM's scheduled jobs are switched off on !domain. Its database is the one from the time of the upgrade!when: a mailing sent since then may still be scheduled in it, and would be sent again. Look at the scheduled mailings in CiviCRM first, then switch the jobs on in the site's form (Edit, CiviCRM cron interval), which said \"!before\" until now.!locked", array(
     '!domain' => $record['return_domain'],
     '!when' => empty($record['return_when']) ? '' : ' (' . $record['return_when'] . ')',
     '!before' => isset($names[$before]) ? $names[$before] : format_interval($before),
+    // Upgrade all sites leaves the old platform locked: no jobs run there.
+    '!locked' => in_array($copy->platform, hosting_civicrm_get_platforms()) ? '' : ' Its platform has to be unlocked before that: while it is locked, the form has no such setting and no CiviCRM jobs run there.',
   )), 'warning');
 }
 

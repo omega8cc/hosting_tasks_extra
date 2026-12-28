@@ -3593,6 +3593,10 @@ function _provision_tasks_extra_return_keys($plan, $name) {
     drush_log(dt('GOBACK/KEYS @name has the CiviCRM keys of the site again (@which).', array('@name' => $name, '@which' => implode(', ', $names))), 'ok');
     return '';
   }
+  if ($plan['keys'] === 'site') {
+    // The three others are its own and fit its database: they stay.
+    return 'its CiviCRM site key could not be made the one the site had last (' . $said . '), so other systems that call this CiviCRM may be refused; that key is CIVICRM_SITE_KEY in civicrm.settings.php of ' . $plan['aside'];
+  }
   return 'its CiviCRM keys could not be given to the site that serves again (' . $said . '), so other systems that call this CiviCRM may be refused and passwords stored in it may not be readable; the keys the site had are in civicrm.settings.php of ' . $plan['aside'];
 }
 
