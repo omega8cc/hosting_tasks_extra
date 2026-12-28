@@ -238,7 +238,11 @@ function _hosting_http_basic_auth_queue_verify(array $nids) {
         $task = hosting_add_task($nid, 'verify');
       }
       catch (Exception $e) {
-        watchdog_exception('hosting_http_basic_auth', $e);
+        _hosting_http_basic_auth_log($e);
+      }
+      catch (Throwable $e) {
+        // PHP 7 and later: an Error is no Exception.
+        _hosting_http_basic_auth_log($e);
       }
     }
     if (!$task) {
@@ -254,11 +258,50 @@ function _hosting_http_basic_auth_queue_verify(array $nids) {
 }
 
 /**
+ * Find these sites and queue a Verify for each.
+ *
+ * Runs in the update inside the panel's move to its new version, where an
+ * exception would undo the whole move: a read that fails is logged, and cron
+ * finds the sites instead.
+ */
+function _hosting_http_basic_auth_verify_wide_sites() {
+  $nids = NULL;
+  try {
+    $nids = _hosting_http_basic_auth_wide_sites();
+  }
+  catch (Exception $e) {
+    _hosting_http_basic_auth_log($e);
+  }
+  catch (Throwable $e) {
+    _hosting_http_basic_auth_log($e);
+  }
+  if ($nids === NULL) {
+    variable_set('hosting_http_basic_auth_verify', 'find');
+    return;
+  }
+  _hosting_http_basic_auth_queue_verify($nids);
+}
+
+/**
+ * Log why a site could not be found or queued.
+ *
+ * @param Exception|Throwable $e
+ *   What was thrown.
+ */
+function _hosting_http_basic_auth_log($e) {
+  watchdog('hosting_http_basic_auth', 'A Verify after a change of the password lines could not be queued: @message', array('@message' => $e->getMessage()), WATCHDOG_ERROR);
+}
+
+/**
  * Implements hook_cron().
  */
 function hosting_http_basic_auth_cron() {
   $nids = variable_get('hosting_http_basic_auth_verify', array());
   if (empty($nids)) {
+    return;
+  }
+  if ($nids === 'find') {
+    _hosting_http_basic_auth_verify_wide_sites();
     return;
   }
   // A site deleted or disabled since then needs none: enabling it writes its

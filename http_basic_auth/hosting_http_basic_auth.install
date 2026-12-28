@@ -96,7 +96,7 @@ function hosting_http_basic_auth_update_7300() {
  */
 function hosting_http_basic_auth_update_7301() {
   if (module_exists('hosting_http_basic_auth') && function_exists('hosting_add_task')) {
-    _hosting_http_basic_auth_queue_verify(_hosting_http_basic_auth_wide_sites());
+    _hosting_http_basic_auth_verify_wide_sites();
   }
 }
 

@@ -393,7 +393,8 @@ function _http_basic_auth_check() {
   // own locations: both print the lines only since provision has the hook for
   // the second. With an older one neither is judged.
   $prints = method_exists('Provision_Config_Nginx_Subdir', 'location_config');
-  $vhost = @file_get_contents($vhostd_path . '/' . $site->uri);
+  // The name Provision_Config_Http_Site::filename() gives it.
+  $vhost = @file_get_contents($vhostd_path . '/' . $site->uri . (drush_get_option('provision_apache_conf_suffix', FALSE) ? '.conf' : ''));
   if (!is_string($vhost)) {
     $missed[$site->uri] = $site->uri;
   }
