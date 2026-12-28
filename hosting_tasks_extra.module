@@ -3607,11 +3607,20 @@ function hosting_tasks_extra_shell_include() {
  * read from the panel's own platform path; '' for a panel of no account.
  */
 function hosting_tasks_extra_account_home() {
-  $nid = function_exists('hosting_get_hostmaster_platform_nid') ? hosting_get_hostmaster_platform_nid() : 0;
-  $panel = $nid ? node_load($nid) : NULL;
-  $m = array();
-  if (is_object($panel) && isset($panel->publish_path) && preg_match('#^(/data/disk/[a-z][a-z0-9_]{0,31})/#', (string) $panel->publish_path, $m)) {
-    return $m[1];
+  $nids = array();
+  if (function_exists('hosting_get_hostmaster_platform_nid')) {
+    $nids[] = hosting_get_hostmaster_platform_nid();
+  }
+  // The variable the first one hangs on can be empty or out of date.
+  if (function_exists('hosting_panel_platforms')) {
+    $nids = array_merge($nids, array_keys(hosting_panel_platforms()));
+  }
+  foreach (array_filter($nids) as $nid) {
+    $panel = node_load($nid);
+    $m = array();
+    if (is_object($panel) && isset($panel->publish_path) && preg_match('#^(/data/disk/[a-z][a-z0-9_]{0,31})/#', (string) $panel->publish_path, $m)) {
+      return $m[1];
+    }
   }
   return '';
 }
