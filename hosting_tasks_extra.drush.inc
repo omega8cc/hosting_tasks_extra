@@ -995,13 +995,7 @@ function hosting_tasks_extra_drupal_upgrade_return_start($task) {
   $task->options['return_new_title'] = preg_replace('/[^A-Za-z0-9._ -]/', '', $new->title);
   $task->options['return_old_title'] = preg_replace('/[^A-Za-z0-9._ -]/', '', $old->title);
   $task->options['return_when'] = $record['return_when'];
-  // Which CiviCRM keys the copy takes from the upgraded site: the site key
-  // alone where the Upgrade let the copy keep the four of the site, since the
-  // three others fit the copy's own database; all four where it did not, when
-  // the Clone had made up new ones, which fit nothing.
-  $kept = db_query_range("SELECT a.value FROM {hosting_task_arguments} a INNER JOIN {hosting_task} t ON t.vid = a.vid
-    WHERE t.nid = :nid AND a.name = :name ORDER BY a.vid DESC", 0, 1, array(':nid' => (int) $record['return_upgrade'], ':name' => 'copy_keys'))->fetchField();
-  $task->options['return_keys'] = ($kept === 'kept') ? 'site' : 'all';
+  $task->options['return_keys'] = hosting_tasks_extra_drupal_upgrade_return_keys(isset($record['return_upgrade']) ? $record['return_upgrade'] : 0);
   $task->options['return_copy_secs'] = hosting_tasks_extra_drupal_upgrade_copy_seconds($site->nid);
   $task->options['return_ceiling'] = (int) variable_get('hosting_task_runner_lock_max_hold', 28800);
   // Which of the two the panel holds as switched on: a step that is done
@@ -1015,6 +1009,27 @@ function hosting_tasks_extra_drupal_upgrade_return_start($task) {
   if (!empty($record['return_copy_was_on'])) {
     $task->options['return_copy_was_on'] = 1;
   }
+}
+
+/**
+ * Which CiviCRM keys a Go back gives the copy from the upgraded site.
+ *
+ * The Upgrade that made the copy says in its row that the copy kept the four
+ * keys of the site. Three of them then fit the copy's own database, also where
+ * the site's have been changed since, and only the site key is taken over. An
+ * Upgrade from before says nothing: its Clone made up four new ones, which fit
+ * nothing.
+ *
+ * @param int $upgrade
+ *   The Upgrade's task.
+ *
+ * @return string
+ *   'site' or 'all'.
+ */
+function hosting_tasks_extra_drupal_upgrade_return_keys($upgrade) {
+  $kept = db_query_range("SELECT a.value FROM {hosting_task_arguments} a INNER JOIN {hosting_task} t ON t.vid = a.vid
+    WHERE t.nid = :nid AND a.name = :name ORDER BY a.vid DESC", 0, 1, array(':nid' => (int) $upgrade, ':name' => 'copy_keys'))->fetchField();
+  return ($kept === 'kept') ? 'site' : 'all';
 }
 
 /**
