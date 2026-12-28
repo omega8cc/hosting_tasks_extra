@@ -3722,11 +3722,14 @@ function drush_provision_tasks_extra_provision_drupal_upgrade_return() {
         $stage = _provision_tasks_extra_return_where($plan);
         if ($stage === 'back' && !$leg['ok']) {
           // The copy holds the name and its rename still reported a
-          // failure: the panel's record of it may not have followed.
-          return drush_set_error('PROVISION_UPGRADE_RETURN_UNFINISHED', dt('GOBACK/RESULT Gone back, last step unfinished: @domain is served from @platform again, but the step that renamed the copy reported a failure (see above), and the panel may still list it as @copy. Ask support.', array(
+          // failure: the panel's record of it may not have followed. The site
+          // serves, so its keys are asked for here as at the end.
+          $keys = _provision_tasks_extra_return_keys($plan, $domain);
+          return drush_set_error('PROVISION_UPGRADE_RETURN_UNFINISHED', dt('GOBACK/RESULT Gone back, last step unfinished: @domain is served from @platform again, but the step that renamed the copy reported a failure (see above), and the panel may still list it as @copy.!keys Ask support.', array(
             '@domain' => $domain,
             '@platform' => $plan['old_title'],
             '@copy' => $copy,
+            '!keys' => ($keys === '') ? '' : ' Besides, ' . _provision_tasks_extra_no_markup($keys) . '.',
           )));
         }
         if ($stage !== 'back') {

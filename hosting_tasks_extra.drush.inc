@@ -292,7 +292,7 @@ function hosting_tasks_extra_drupal_upgrade_start($task) {
   // Kept on the row for what comes after: the platform the site left. It
   // is written now and not only by the save that ends the run, so a runner
   // that dies after the move does not lose it.
-  hosting_tasks_extra_task_args_keep($task, array('source_platform' => (int) $site->platform, 'copy_keys' => 'kept'));
+  hosting_tasks_extra_task_args_keep($task, array('source_platform' => (int) $site->platform));
   hosting_tasks_extra_drupal_upgrade_start_options($task, $site, $target_nid, $copy);
 }
 
@@ -300,6 +300,9 @@ function hosting_tasks_extra_drupal_upgrade_start($task) {
  * The options an Upgrade's backend gets, its target given.
  */
 function hosting_tasks_extra_drupal_upgrade_start_options($task, $site, $target_nid, $copy) {
+  // For a Go back: the way-back copy of this run keeps the site's CiviCRM keys
+  // (hosting_tasks_extra_drupal_upgrade_return_keys()).
+  hosting_tasks_extra_task_args_keep($task, array('copy_keys' => 'kept'));
   $source = node_load($site->platform);
   $target = node_load($target_nid);
   $tasks = hosting_available_tasks('site');
@@ -404,7 +407,6 @@ function hosting_tasks_extra_drupal_upgrade_build_start($task, $site, $accounts)
   // platform it made, which the next run refuses beside.
   hosting_tasks_extra_task_args_keep($task, array(
     'source_platform' => (int) $site->platform,
-    'copy_keys' => 'kept',
     'successor' => (int) $made->nid,
     'successor_name' => $plan['title'],
     'successor_path' => $plan['folder'],
@@ -1110,12 +1112,28 @@ function hosting_tasks_extra_drupal_upgrade_return_civicrm($site, $copy, $record
   }
   $names = hosting_civicrm_cron_interval_options();
   $before = (int) $record['return_civicrm_cron'];
-  drush_log(dt("GOBACK/CIVICRM CiviCRM's scheduled jobs are switched off on !domain. Its database is the one from the time of the upgrade!when: a mailing sent since then may still be scheduled in it, and would be sent again. Look at the scheduled mailings in CiviCRM first, then switch the jobs on in the site's form (Edit, CiviCRM cron interval), which said \"!before\" until now.!locked", array(
+  $when = empty($record['return_when']) ? '' : ' (' . $record['return_when'] . ')';
+  if ($before === HOSTING_CIVICRM_CRON_SITE_DISABLED) {
+    drush_log(dt("GOBACK/CIVICRM CiviCRM's scheduled jobs are off on !domain, as they were before, and stay off: nothing has to be done. Its database is the one from the time of the upgrade!when. Should you want the jobs one day, look at the scheduled mailings in CiviCRM first: a mailing sent since then may still be scheduled in it, and would be sent again.", array(
+      '!domain' => $record['return_domain'],
+      '!when' => $when,
+    )), 'warning');
+    return;
+  }
+  // Upgrade all sites leaves the old platform locked. Where its sites run no
+  // jobs the form has no setting for them either.
+  $wait = '';
+  if (!in_array($copy->platform, hosting_civicrm_get_platforms())) {
+    $platform = node_load($copy->platform);
+    $wait = (isset($platform->platform_status) && $platform->platform_status == HOSTING_PLATFORM_LOCKED)
+      ? ' Its platform has to be unlocked before that: while it is locked, the form has no such setting and no CiviCRM jobs run there.'
+      : ' Its platform has to be enabled before that: until it is, the form has no such setting and no CiviCRM jobs run there.';
+  }
+  drush_log(dt("GOBACK/CIVICRM CiviCRM's scheduled jobs are switched off on !domain. Its database is the one from the time of the upgrade!when: a mailing sent since then may still be scheduled in it, and would be sent again. Look at the scheduled mailings in CiviCRM first, then switch the jobs on in the site's form (Edit, CiviCRM cron interval), which said \"!before\" until now.!wait", array(
     '!domain' => $record['return_domain'],
-    '!when' => empty($record['return_when']) ? '' : ' (' . $record['return_when'] . ')',
+    '!when' => $when,
     '!before' => isset($names[$before]) ? $names[$before] : format_interval($before),
-    // Upgrade all sites leaves the old platform locked: no jobs run there.
-    '!locked' => in_array($copy->platform, hosting_civicrm_get_platforms()) ? '' : ' Its platform has to be unlocked before that: while it is locked, the form has no such setting and no CiviCRM jobs run there.',
+    '!wait' => $wait,
   )), 'warning');
 }
 
