@@ -1,5 +1,9 @@
 <?php
 
+/**
+ * How many cron runs try to queue the Verifies a change of the password lines asks for.
+ */
+define('HOSTING_HTTP_BASIC_AUTH_VERIFY_RUNS', 10);
 
 /**
  * Implements hook_form_alter().
@@ -219,23 +223,40 @@ function _hosting_http_basic_auth_wide_sites() {
 }
 
 /**
- * Queue a Verify for each of these sites, and keep those not taken.
+ * Those of these sites that are still enabled.
  *
- * The panel takes no task while it moves to its new version, and a refused
- * one is lost: the sites it refused stay in a variable, and cron queues them
- * until each is taken. Never throws, as it runs inside that move too.
+ * A site deleted or disabled since then needs no Verify: enabling it writes its
+ * files anew.
  *
  * @param array $nids
  *   Site node ids.
+ *
+ * @return array
+ *   Site node ids.
+ */
+function _hosting_http_basic_auth_enabled_sites(array $nids) {
+  return db_query("SELECT n.nid FROM {node} n INNER JOIN {hosting_site} s ON s.vid = n.vid
+    WHERE s.status = :enabled AND n.nid IN (:nids)", array(':enabled' => HOSTING_SITE_ENABLED, ':nids' => $nids))->fetchCol();
+}
+
+/**
+ * Queue a Verify for each of these sites. Never throws.
+ *
+ * @param array $nids
+ *   Site node ids.
+ *
+ * @return array
+ *   The sites the panel did not take a Verify for.
  */
 function _hosting_http_basic_auth_queue_verify(array $nids) {
   $left = array();
+  // While it moves to its new version the panel takes no task.
   $moving = function_exists('hosting_panel_is_moving') && hosting_panel_is_moving();
   foreach ($nids as $nid) {
-    $task = FALSE;
+    $taken = FALSE;
     if (!$moving) {
       try {
-        $task = hosting_add_task($nid, 'verify');
+        $taken = (bool) hosting_add_task($nid, 'verify');
       }
       catch (Exception $e) {
         _hosting_http_basic_auth_log($e);
@@ -244,35 +265,22 @@ function _hosting_http_basic_auth_queue_verify(array $nids) {
         // PHP 7 and later: an Error is no Exception.
         _hosting_http_basic_auth_log($e);
       }
+      // A save that breaks late can leave its task in the queue.
+      $taken = $taken || _hosting_http_basic_auth_verify_is_due($nid);
     }
-    if (!$task) {
+    if (!$taken) {
       $left[] = $nid;
     }
   }
-  if ($left) {
-    variable_set('hosting_http_basic_auth_verify', $left);
-  }
-  else {
-    variable_del('hosting_http_basic_auth_verify');
-  }
+  return $left;
 }
 
 /**
- * Find these sites and queue a Verify for each.
- *
- * Runs in the update inside the panel's move to its new version, where an
- * exception would undo the whole move: a read that fails is logged, and cron
- * finds the sites instead.
+ * Whether a Verify of this site waits or runs. Never throws.
  */
-function _hosting_http_basic_auth_verify_wide_sites() {
-  $nids = NULL;
+function _hosting_http_basic_auth_verify_is_due($nid) {
   try {
-    // Updates run without hook_init, and the access hooks of a task's save need
-    // the constants it defines.
-    if (!defined('HOSTING_ADMIN_CLIENT')) {
-      hosting_init();
-    }
-    $nids = _hosting_http_basic_auth_wide_sites();
+    return (bool) hosting_task_outstanding($nid, 'verify');
   }
   catch (Exception $e) {
     _hosting_http_basic_auth_log($e);
@@ -280,11 +288,48 @@ function _hosting_http_basic_auth_verify_wide_sites() {
   catch (Throwable $e) {
     _hosting_http_basic_auth_log($e);
   }
-  if ($nids === NULL) {
-    variable_set('hosting_http_basic_auth_verify', 'find');
+  return FALSE;
+}
+
+/**
+ * Queue the Verifies a change of the password lines asks for.
+ *
+ * The update calls this inside the panel's move to its new version, where an
+ * exception would undo the whole move: what breaks is logged. The sites without
+ * a Verify then stay in a variable, and cron tries again, but not for ever.
+ *
+ * @param array|null $nids
+ *   Site node ids, or NULL to find the sites first.
+ * @param int $run
+ *   Which cron run this is; 0 in the update.
+ */
+function _hosting_http_basic_auth_verify_sites($nids = NULL, $run = 0) {
+  $left = $nids;
+  try {
+    // Updates run without hook_init, and the access hooks of a task's save need
+    // the constants it defines.
+    if (!defined('HOSTING_ADMIN_CLIENT')) {
+      hosting_init();
+    }
+    $left = _hosting_http_basic_auth_queue_verify($nids === NULL ? _hosting_http_basic_auth_wide_sites() : _hosting_http_basic_auth_enabled_sites($nids));
+  }
+  catch (Exception $e) {
+    _hosting_http_basic_auth_log($e);
+  }
+  catch (Throwable $e) {
+    _hosting_http_basic_auth_log($e);
+  }
+  if ($left !== array() && $run < HOSTING_HTTP_BASIC_AUTH_VERIFY_RUNS) {
+    variable_set('hosting_http_basic_auth_verify', array('sites' => $left, 'run' => $run));
     return;
   }
-  _hosting_http_basic_auth_queue_verify($nids);
+  variable_del('hosting_http_basic_auth_verify');
+  if ($left === NULL) {
+    watchdog('hosting_http_basic_auth', 'The sites that need a Verify after a change of the password lines could not be found in @runs cron runs, and cron no longer tries. Verify the sites with a password by hand.', array('@runs' => $run), WATCHDOG_ERROR);
+  }
+  elseif ($left) {
+    watchdog('hosting_http_basic_auth', 'No Verify could be queued in @runs cron runs for @count of the sites that need one after a change of the password lines, and cron no longer tries. Verify them by hand: node @nids.', array('@runs' => $run, '@count' => count($left), '@nids' => implode(', ', $left)), WATCHDOG_ERROR);
+  }
 }
 
 /**
@@ -301,19 +346,10 @@ function _hosting_http_basic_auth_log($e) {
  * Implements hook_cron().
  */
 function hosting_http_basic_auth_cron() {
-  $nids = variable_get('hosting_http_basic_auth_verify', array());
-  if (empty($nids)) {
-    return;
+  $kept = variable_get('hosting_http_basic_auth_verify', array());
+  if (!empty($kept)) {
+    _hosting_http_basic_auth_verify_sites($kept['sites'], $kept['run'] + 1);
   }
-  if ($nids === 'find') {
-    _hosting_http_basic_auth_verify_wide_sites();
-    return;
-  }
-  // A site deleted or disabled since then needs none: enabling it writes its
-  // files anew.
-  $nids = db_query("SELECT n.nid FROM {node} n INNER JOIN {hosting_site} s ON s.vid = n.vid
-    WHERE s.status = :enabled AND n.nid IN (:nids)", array(':enabled' => HOSTING_SITE_ENABLED, ':nids' => $nids))->fetchCol();
-  _hosting_http_basic_auth_queue_verify($nids);
 }
 
 /**
