@@ -968,6 +968,11 @@ function hosting_tasks_extra_drupal_upgrade_return_start($task) {
   // gets there (hosting_tasks_extra_drupal_upgrade_return_end()).
   $record['return_end'] = 'pending';
   hosting_tasks_extra_task_args_keep($task, $record);
+  // The copy's CiviCRM jobs off before it is switched on: one made when a
+  // copy still started with them on would run them under its own name.
+  if (isset($record['return_civicrm_cron']) && $record['return_civicrm_cron'] !== '' && function_exists('hosting_civicrm_cron_interval_set')) {
+    hosting_civicrm_cron_interval_set($copy_node->nid, HOSTING_CIVICRM_CRON_SITE_DISABLED);
+  }
 
   $new = node_load($site->platform);
   $old = node_load($copy_node->platform);
@@ -1004,7 +1009,11 @@ function hosting_tasks_extra_drupal_upgrade_return_start($task) {
  *
  * A rename moves a redirection only when it names the old name or its www
  * or bare companion, leaves custom aliases on the renamed site and switches
- * HTTPS off; the copy never had any of them.
+ * HTTPS off; the copy never had any of them. The interval of the CiviCRM
+ * jobs is recorded to be named, not to be given to the copy
+ * (hosting_tasks_extra_drupal_upgrade_return_civicrm()); it is read from the
+ * site's record, as the loaded site lacks it on a platform the jobs do not
+ * run for.
  *
  * @return array
  *   Task arguments, each a plain string.
@@ -1025,7 +1034,59 @@ function hosting_tasks_extra_drupal_upgrade_return_settings($site) {
     'return_ssl_enabled' => isset($site->ssl_enabled) ? (int) $site->ssl_enabled : '',
     'return_ssl_key' => isset($site->ssl_key) ? (int) $site->ssl_key : '',
     'return_cron' => (isset($site->cron_interval) && is_numeric($site->cron_interval)) ? (int) $site->cron_interval : '',
+    'return_civicrm_cron' => function_exists('hosting_civicrm_cron_interval_get') ? (string) hosting_civicrm_cron_interval_get($site->nid) : '',
   );
+}
+
+/**
+ * Whether CiviCRM is installed in a site, as far as this process can tell.
+ */
+function hosting_tasks_extra_site_has_civicrm($site) {
+  if (!isset($site->civicrm_version)) {
+    // Its platform carries none.
+    return FALSE;
+  }
+  $platform = node_load($site->platform);
+  if (!is_object($platform) || empty($platform->publish_path) || !function_exists('_provision_tasks_extra_docroot')) {
+    return TRUE;
+  }
+  $folder = _provision_tasks_extra_docroot($platform->publish_path) . '/sites/' . hosting_site_clean_domain($site->title);
+  return !@is_dir($folder) || @is_file($folder . '/civicrm.settings.php');
+}
+
+/**
+ * Leaves CiviCRM's jobs off on both sites after a Go back, and says so.
+ *
+ * The site that serves again has the database of the time of the Upgrade. A
+ * mailing the upgraded site has sent since is still scheduled there, and jobs
+ * that have never run for a record are due at once: switched on here they
+ * would send it a second time, which nobody can call back. So the owner looks
+ * first and switches them on.
+ *
+ * @param object $site
+ *   The upgraded site, set aside.
+ * @param object $copy
+ *   The site that serves again.
+ * @param array $record
+ *   What the first run recorded. A Go back begun before the interval was
+ *   recorded has none: the jobs are left as they are then.
+ */
+function hosting_tasks_extra_drupal_upgrade_return_civicrm($site, $copy, $record) {
+  if (!isset($record['return_civicrm_cron']) || $record['return_civicrm_cron'] === '' || !function_exists('hosting_civicrm_cron_interval_set')) {
+    return;
+  }
+  hosting_civicrm_cron_interval_set($site->nid, HOSTING_CIVICRM_CRON_SITE_DISABLED);
+  hosting_civicrm_cron_interval_set($copy->nid, HOSTING_CIVICRM_CRON_SITE_DISABLED);
+  if (!hosting_tasks_extra_site_has_civicrm($copy)) {
+    return;
+  }
+  $names = hosting_civicrm_cron_interval_options();
+  $before = (int) $record['return_civicrm_cron'];
+  drush_log(dt("GOBACK/CIVICRM CiviCRM's scheduled jobs are switched off on !domain. Its database is the one from the time of the upgrade!when: a mailing sent since then may still be scheduled in it, and would be sent again. Look at the scheduled mailings in CiviCRM first, then switch the jobs on in the site's form (Edit, CiviCRM cron interval), which said \"!before\" until now.", array(
+    '!domain' => $record['return_domain'],
+    '!when' => empty($record['return_when']) ? '' : ' (' . $record['return_when'] . ')',
+    '!before' => isset($names[$before]) ? $names[$before] : format_interval($before),
+  )), 'warning');
 }
 
 /**
@@ -1105,7 +1166,8 @@ function hosting_tasks_extra_hosting_drupal_upgrade_return_task_rollback($task, 
  * Both nodes are read again and judged by the name each holds now. Where
  * the copy holds the site's name, the site that was set aside loses its
  * custom aliases, its redirection and its cron first, and the restored site
- * then gets what the first run recorded; where the upgraded site holds its
+ * then gets what the first run recorded, but for CiviCRM's scheduled jobs,
+ * which stay off with a warning; where the upgraded site holds its
  * name again, it gets its own settings back, also when the step that was to
  * switch it on failed. A Verify of each site that was changed writes it
  * out. A run that left the name with neither changes nothing here: the next
@@ -1164,6 +1226,8 @@ function hosting_tasks_extra_drupal_upgrade_return_settle($task, $record) {
     hosting_tasks_extra_drupal_upgrade_return_apply($site, $record, TRUE);
     hosting_add_task($site->nid, 'verify');
     hosting_tasks_extra_drupal_upgrade_return_apply($copy, $record);
+    // After both saves, which write the interval the site was loaded with.
+    hosting_tasks_extra_drupal_upgrade_return_civicrm($site, $copy, $record);
     hosting_add_task($copy->nid, 'verify');
     return 'back';
   }
