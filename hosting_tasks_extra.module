@@ -839,14 +839,22 @@ function hosting_tasks_extra_drupal_upgrade_targets($site, $account, $reset = FA
   $found = &drupal_static(__FUNCTION__, array());
   $key = (int) $site->nid . ':' . (int) $account->uid;
   if ($reset) {
-    drupal_static_reset('hosting_tasks_extra_drupal_upgrade_lock');
-    drupal_static_reset('hosting_tasks_extra_drupal_upgrade_report');
+    hosting_tasks_extra_drupal_upgrade_forget();
     unset($found[$key]);
   }
   if (!isset($found[$key])) {
     $found[$key] = _hosting_tasks_extra_drupal_upgrade_targets($site, $account);
   }
   return $found[$key];
+}
+
+/**
+ * Has what the sites of one request are judged by read again.
+ */
+function hosting_tasks_extra_drupal_upgrade_forget() {
+  foreach (array('lock', 'report', 'instances', 'judged') as $what) {
+    drupal_static_reset('hosting_tasks_extra_drupal_upgrade_' . $what);
+  }
 }
 
 /**
@@ -924,17 +932,17 @@ function _hosting_tasks_extra_drupal_upgrade_targets($site, $account) {
   $profile = node_load($site->profile);
   // Every codebase carries core's own profiles, so they tell no two apart.
   $core_profile = !is_object($profile) || empty($profile->short_name) || in_array($profile->short_name, array('standard', 'minimal', 'testing', 'demo_umami'), TRUE);
-  $own = hosting_tasks_extra_platform_own();
-  $instances = hosting_package_instances_load(array('r.type' => 'platform', 'n.nid' => $site->profile, 'h.status' => HOSTING_PLATFORM_ENABLED) + $own);
-  if (is_object($profile) && !empty($profile->short_name)) {
-    $instances += hosting_package_instances_load(array('r.type' => 'platform', 'p.old_short_name' => $profile->short_name, 'h.status' => HOSTING_PLATFORM_ENABLED) + $own);
-  }
+  $instances = hosting_tasks_extra_drupal_upgrade_instances($site->profile, $profile);
   $allowed = ($account->uid == 1) ? NULL : _hosting_get_allowed_platforms($account->uid);
   // A platform the site was upgraded away from takes no Migrate of it back
   // (hosting_tasks_extra_drupal_upgrade_migrate_start()), whatever release it
   // carries now: the Upgrade's own move would be refused there.
   $left = hosting_tasks_extra_drupal_upgrade_left_platforms($site);
   $leftover = NULL;
+  // What one platform is judged by is the same for every site of this one that
+  // has the same packages and the same list: judged once for them all.
+  $judged = &drupal_static('hosting_tasks_extra_drupal_upgrade_judged', array());
+  $same = hosting_tasks_extra_drupal_upgrade_signature($site, $site_modes);
   foreach ($instances as $instance) {
     $nid = (int) $instance->rid;
     if ($nid == $site->platform || isset($out['targets'][$nid])) {
@@ -950,7 +958,10 @@ function _hosting_tasks_extra_drupal_upgrade_targets($site, $account) {
     if (hosting_tasks_extra_platform_is_foreign($nid)) {
       continue;
     }
-    $entry = _hosting_tasks_extra_drupal_upgrade_target($site, $platform, $source_root, $release, $modules, $platform_modes, $site_modes, $target, $instance, $core_profile);
+    if (!isset($judged[$same][$instance->iid])) {
+      $judged[$same][$instance->iid] = _hosting_tasks_extra_drupal_upgrade_target($site, $platform, $source_root, $release, $modules, $platform_modes, $site_modes, $target, $instance, $core_profile);
+    }
+    $entry = $judged[$same][$instance->iid];
     // Only one that would be offered as a newer version is said to be left:
     // an older one is not shown at all.
     if ($entry['listed'] && in_array($nid, $left)) {
@@ -1012,7 +1023,54 @@ function _hosting_tasks_extra_drupal_upgrade_targets($site, $account) {
 }
 
 /**
+ * The enabled platforms that carry an install profile, by its instance there.
+ *
+ * As the Migrate form finds them, also under the name the profile had before.
+ */
+function hosting_tasks_extra_drupal_upgrade_instances($profile_nid, $profile) {
+  $found = &drupal_static(__FUNCTION__, array());
+  if (!isset($found[$profile_nid])) {
+    $own = hosting_tasks_extra_platform_own();
+    $instances = hosting_package_instances_load(array('r.type' => 'platform', 'n.nid' => $profile_nid, 'h.status' => HOSTING_PLATFORM_ENABLED) + $own);
+    if (is_object($profile) && !empty($profile->short_name)) {
+      $instances += hosting_package_instances_load(array('r.type' => 'platform', 'p.old_short_name' => $profile->short_name, 'h.status' => HOSTING_PLATFORM_ENABLED) + $own);
+    }
+    $found[$profile_nid] = $instances;
+  }
+  return $found[$profile_nid];
+}
+
+/**
+ * A text that two sites of one platform share when every platform is judged
+ * alike for both: _hosting_tasks_extra_drupal_upgrade_target() reads nothing
+ * of a site but what is in it.
+ *
+ * @param array $site_modes
+ *   The site's own list.
+ */
+function hosting_tasks_extra_drupal_upgrade_signature($site, $site_modes) {
+  // Its packages: the rows its modules and the comparison are read from.
+  $packages = db_query("SELECT COUNT(iid) AS n, SUM(CRC32(CONCAT_WS(':', platform, package_id, version_code, schema_version, status, filename))) AS a,
+      BIT_XOR(CAST(CONV(LEFT(MD5(CONCAT_WS(':', platform, package_id, version_code, schema_version, status, filename)), 16), 16, 10) AS UNSIGNED)) AS b
+    FROM {hosting_package_instance} WHERE rid = :rid AND platform IN (:platforms)", array(
+      ':rid' => (int) $site->nid,
+      ':platforms' => array(0, -1, (int) $site->platform),
+    ))->fetchAssoc();
+  // Of the list's file the name alone is ever said, and no site is in it.
+  if (isset($site_modes['file'])) {
+    $site_modes['file'] = basename($site_modes['file']);
+  }
+  // A site whose number a profile's instance carries as well is judged alone.
+  $alone = function_exists('hosting_package_ref_ambiguous') ? (string) hosting_package_ref_ambiguous($site->nid, 'site') : (string) $site->nid;
+  return md5(serialize(array((int) $site->platform, (int) $site->profile, $packages, $site_modes, $alone === '' ? '' : $alone . $site->nid)));
+}
+
+/**
  * Judges one platform as a target for a site: rules 4 to 10.
+ *
+ * The answer is used for every site with the same
+ * hosting_tasks_extra_drupal_upgrade_signature(): what is new here and differs
+ * from site to site has to go into that, or into the caller.
  */
 function _hosting_tasks_extra_drupal_upgrade_target($site, $platform, $source_root, $release, $modules, $platform_modes, $site_modes, $target, $instance, $core_profile) {
   $entry = array(
@@ -2536,12 +2594,10 @@ function hosting_tasks_extra_drupal_upgrade_all_judge($platform, $account) {
     ))->fetchCol();
   // Read once for all the sites, fresh.
   drupal_static_reset('hosting_tasks_extra_drupal_upgrade_targets');
-  drupal_static_reset('hosting_tasks_extra_drupal_upgrade_lock');
-  drupal_static_reset('hosting_tasks_extra_drupal_upgrade_report');
+  hosting_tasks_extra_drupal_upgrade_forget();
   $sites = array();
-  foreach ($nids as $nid) {
-    $site = node_load($nid, NULL, TRUE);
-    if (!is_object($site) || $site->type != 'site') {
+  foreach ($nids ? node_load_multiple($nids, array(), TRUE) : array() as $nid => $site) {
+    if ($site->type != 'site') {
       continue;
     }
     if (!node_access('view', $site, $account)) {
@@ -2569,9 +2625,15 @@ function hosting_tasks_extra_drupal_upgrade_all_judge($platform, $account) {
       }
     }
   }
+  // Whether a task of a site waits or runs is the site's alone, whatever the
+  // platform.
+  $busy = array();
+  foreach ($out['targets'] ? $sites : array() as $nid => $site) {
+    $busy[$nid] = hosting_tasks_extra_drupal_upgrade_busy($nid);
+  }
   foreach (array_keys($out['targets']) as $target_nid) {
     foreach ($sites as $nid => $site) {
-      $verdict = _hosting_tasks_extra_drupal_upgrade_all_verdict($site, $account, $target_nid, isset($out['copy'][$nid]));
+      $verdict = _hosting_tasks_extra_drupal_upgrade_all_verdict($site, $account, $target_nid, isset($out['copy'][$nid]), $busy[$nid]);
       $out['targets'][$target_nid]['verdicts'][$nid] = $verdict;
       if ($verdict['ready']) {
         $out['targets'][$target_nid]['ready']++;
@@ -2584,10 +2646,14 @@ function hosting_tasks_extra_drupal_upgrade_all_judge($platform, $account) {
 /**
  * One site against one platform, as the dialog shows it.
  *
+ * @param string $busy
+ *   What hosting_tasks_extra_drupal_upgrade_busy() says of the site, where the
+ *   caller has asked already.
+ *
  * @return array
  *   'ready', 'text' (for the table) and 'why' (why it is left out, or '').
  */
-function _hosting_tasks_extra_drupal_upgrade_all_verdict($site, $account, $target_nid, $copy) {
+function _hosting_tasks_extra_drupal_upgrade_all_verdict($site, $account, $target_nid, $copy, $busy = NULL) {
   if ($copy) {
     return array('ready' => FALSE, 'text' => t('A way-back copy'), 'why' => 'a way-back copy');
   }
@@ -2602,7 +2668,7 @@ function _hosting_tasks_extra_drupal_upgrade_all_verdict($site, $account, $targe
     }
     return array('ready' => FALSE, 'text' => t('Not ready: @why', array('@why' => $entry['why'])), 'why' => 'not ready: ' . $entry['why']);
   }
-  $busy = hosting_tasks_extra_drupal_upgrade_busy($site->nid);
+  $busy = isset($busy) ? $busy : hosting_tasks_extra_drupal_upgrade_busy($site->nid);
   if ($busy !== '') {
     return array('ready' => FALSE, 'text' => t('Busy: a @type task is waiting or running', array('@type' => $busy)), 'why' => 'busy: a ' . $busy . ' task is waiting or running');
   }
@@ -2726,7 +2792,7 @@ function hosting_task_drupal_upgrade_all_form($node) {
   $platform = check_plain($node->title);
   $form['what'] = array(
     '#markup' => '<p>' . t('Sites are upgraded one at a time, each exactly like the Upgrade button on a site page. If one site does not upgrade, the sites after it are not started and stay as they are.') . '</p>'
-      . '<p>' . t('!platform is locked first, so no new sites are created on it; until it is unlocked, sites still on it cannot be moved or cloned from the panel.', array('!platform' => $platform)) . '</p>'
+      . '<p>' . t('!platform is locked first, so no new sites are created on it. Sites still on it can be moved or cloned to another platform.', array('!platform' => $platform)) . '</p>'
       . '<p><strong>' . t('Do not queue a backup, copy or move of these sites while they are upgraded:') . '</strong> ' . t('a site with one waiting is not upgraded, and the sites after it are not started.') . '</p>',
     '#weight' => 50,
   );
@@ -2899,7 +2965,11 @@ function hosting_tasks_extra_drupal_upgrade_all_enqueue_locked($platform_nid, $t
     return $out;
   }
   $out = _hosting_tasks_extra_drupal_upgrade_all_enqueue((int) $platform_nid, (int) $target_nid, $account, $out, $queued_by, $except);
-  lock_release($name);
+  // Inside the caller's transaction nobody else sees these rows yet, and would
+  // judge the platform as if there were none: held until the request ends.
+  if (!Database::getConnection()->inTransaction()) {
+    lock_release($name);
+  }
   return $out;
 }
 
@@ -2954,6 +3024,17 @@ function _hosting_tasks_extra_drupal_upgrade_all_enqueue($platform_nid, $target_
   if (!$ready) {
     $out['why'] = 'no site here is ready for that platform';
     return $out;
+  }
+  // "Migrate Sites" queues for one site after the other and sees none of these
+  // rows until they are all there. Its lock on each site keeps it away, and
+  // what it has queued since the sites were judged ends this.
+  foreach ($ready as $nid) {
+    $held = lock_acquire('hosting_migrate:' . $nid, 120.0) && lock_acquire('hosting_migrate:' . $nid, 120.0);
+    if (!$held || hosting_tasks_extra_drupal_upgrade_busy($nid) !== '') {
+      $out['refused'] = array();
+      $out['why'] = 'a task of ' . $judged['sites'][$nid] . ' is being queued as well; look again in a minute';
+      return $out;
+    }
   }
   $transaction = db_transaction();
   try {
@@ -3040,9 +3121,40 @@ function hosting_tasks_extra_drupal_upgrade_all_line($platform) {
       '@said' => ($said !== '') ? $said : t('its build ended without a result.'),
     ));
   }
+  $run = hosting_tasks_extra_drupal_upgrade_all_counts($platform->nid);
+  if (!$run) {
+    return '';
+  }
+  $said = array();
+  foreach ($run['counts'] as $what => $n) {
+    if ($n || $what === 'upgraded') {
+      $said[] = $n . ' ' . $what;
+    }
+  }
+  // t()'s output, escaped already.
+  if ($run['open']) {
+    return t('Upgrading all sites (started @when): @counts.', array('@when' => format_date($run['time'], 'custom', 'j M H:i'), '@counts' => implode(', ', $said)));
+  }
+  $text = t('The last Upgrade all sites (@when): @counts.', array('@when' => format_date($run['time'], 'custom', 'j M'), '@counts' => implode(', ', $said)));
+  if ($platform->platform_status == HOSTING_PLATFORM_LOCKED) {
+    $text .= ' ' . t('This platform stays locked.');
+  }
+  return $text;
+}
+
+/**
+ * The newest Upgrade all sites run of a platform, counted.
+ *
+ * @return array|false
+ *   'time' it was queued, 'open' while it is under way, and 'counts': how many
+ *   sites are upgraded, running, waiting, failed and not started. FALSE for a
+ *   platform without a run.
+ */
+function hosting_tasks_extra_drupal_upgrade_all_counts($platform_nid) {
+  $facts = hosting_tasks_extra_drupal_upgrade_all_facts($platform_nid);
   $parts = ($facts['run_token'] !== '') ? hosting_tasks_extra_drupal_upgrade_all_token($facts['run_token']) : FALSE;
   if (!$facts['run'] || !$parts) {
-    return '';
+    return FALSE;
   }
   $counts = array('upgraded' => 0, 'running' => 0, 'waiting' => 0, 'failed' => 0, 'not started' => 0);
   $open = in_array($facts['run_status'], array(HOSTING_TASK_QUEUED, HOSTING_TASK_PROCESSING));
@@ -3065,21 +3177,7 @@ function hosting_tasks_extra_drupal_upgrade_all_line($platform) {
       $counts['failed']++;
     }
   }
-  $said = array();
-  foreach ($counts as $what => $n) {
-    if ($n || $what === 'upgraded') {
-      $said[] = $n . ' ' . $what;
-    }
-  }
-  // t()'s output, escaped already.
-  if ($open) {
-    return t('Upgrading all sites (started @when): @counts.', array('@when' => format_date($parts['time'], 'custom', 'j M H:i'), '@counts' => implode(', ', $said)));
-  }
-  $text = t('The last Upgrade all sites (@when): @counts.', array('@when' => format_date($parts['time'], 'custom', 'j M'), '@counts' => implode(', ', $said)));
-  if ($platform->platform_status == HOSTING_PLATFORM_LOCKED) {
-    $text .= ' ' . t('This platform stays locked.');
-  }
-  return $text;
+  return array('time' => $parts['time'], 'open' => $open, 'counts' => $counts);
 }
 
 /**
@@ -3418,8 +3516,7 @@ function hosting_tasks_extra_upgrade_due_lines($file = '/data/conf/drupal-suppor
     ))->fetchCol();
   // Read once for all the sites, fresh.
   drupal_static_reset('hosting_tasks_extra_drupal_upgrade_targets');
-  drupal_static_reset('hosting_tasks_extra_drupal_upgrade_lock');
-  drupal_static_reset('hosting_tasks_extra_drupal_upgrade_report');
+  hosting_tasks_extra_drupal_upgrade_forget();
   $lines = array();
   foreach ($nids as $nid) {
     $site = node_load($nid);
@@ -3510,11 +3607,20 @@ function hosting_tasks_extra_shell_include() {
  * read from the panel's own platform path; '' for a panel of no account.
  */
 function hosting_tasks_extra_account_home() {
-  $nid = function_exists('hosting_get_hostmaster_platform_nid') ? hosting_get_hostmaster_platform_nid() : 0;
-  $panel = $nid ? node_load($nid) : NULL;
-  $m = array();
-  if (is_object($panel) && isset($panel->publish_path) && preg_match('#^(/data/disk/[a-z][a-z0-9_]{0,31})/#', (string) $panel->publish_path, $m)) {
-    return $m[1];
+  $nids = array();
+  if (function_exists('hosting_get_hostmaster_platform_nid')) {
+    $nids[] = hosting_get_hostmaster_platform_nid();
+  }
+  // The variable the first one hangs on can be empty or out of date.
+  if (function_exists('hosting_panel_platforms')) {
+    $nids = array_merge($nids, array_keys(hosting_panel_platforms()));
+  }
+  foreach (array_filter($nids) as $nid) {
+    $panel = node_load($nid);
+    $m = array();
+    if (is_object($panel) && isset($panel->publish_path) && preg_match('#^(/data/disk/[a-z][a-z0-9_]{0,31})/#', (string) $panel->publish_path, $m)) {
+      return $m[1];
+    }
   }
   return '';
 }
@@ -4739,13 +4845,64 @@ function hosting_task_platform_successor_form_validate($form, &$form_state) {
  *   Markup, '' for none.
  */
 function hosting_tasks_extra_platform_successor_line($platform) {
+  $family = hosting_tasks_extra_platform_successor_family($platform);
+  $items = array();
+  $from = $family['from'];
+  if ($from) {
+    $link = l($from->platform->title, 'node/' . $from->platform->nid);
+    $words = array(
+      '!link' => $link,
+      '@date' => format_date($from->time, 'custom', 'Y-m-d'),
+      '@kind' => hosting_tasks_extra_platform_successor_kind($from->platform, $platform),
+    );
+    if (!$from->row) {
+      $items[] = t('Built from !link on @date: @kind.', $words);
+    }
+    else {
+      // A site is named only to a viewer who may see it: the build is
+      // offered to every client of the platform it came from.
+      $site = $from->row->site ? node_load($from->row->site) : FALSE;
+      $words['!task'] = t('Build newer version');
+      if ($from->row->site) {
+        $words['!task'] = (is_object($site) && node_access('view', $site)) ? t('the Upgrade of !site', array('!site' => l($site->title, 'node/' . $site->nid))) : t('an Upgrade');
+      }
+      // A build from the lock of the platform it came from says so.
+      $mode = db_query("SELECT value FROM {hosting_task_arguments} WHERE vid = :vid AND name = :name", array(
+        ':vid' => (int) $from->row->vid,
+        ':name' => $from->row->site ? 'build_mode' : 'mode',
+      ))->fetchField();
+      if ($mode === 'lock') {
+        $words['!link'] = t('the composer.lock of !platform', array('!platform' => $link));
+      }
+      $items[] = t('Built by !task from !link on @date: @kind.', $words);
+    }
+  }
+  foreach ($family['built'] as $built) {
+    $items[] = t('!link built on @date: @kind.', array(
+      '!link' => l($built->platform->title, 'node/' . $built->platform->nid),
+      '@date' => format_date($built->time, 'custom', 'Y-m-d'),
+      '@kind' => hosting_tasks_extra_platform_successor_kind($platform, $built->platform),
+    ));
+  }
+  return implode('<br />', $items);
+}
+
+/**
+ * The platform a platform was built from, and the builds kept of the last
+ * three made from it.
+ *
+ * @return array
+ *   'from': FALSE, or an object with 'platform' (its node), 'time' and 'row',
+ *   the run that built it, or FALSE when that is gone with its site.
+ *   'built': objects with 'platform' and 'time', the newest first.
+ */
+function hosting_tasks_extra_platform_successor_family($platform) {
+  $family = array('from' => FALSE, 'built' => array());
   if (!hosting_tasks_extra_successor_include()) {
-    return '';
+    return $family;
   }
   $ended = array(HOSTING_TASK_SUCCESS, HOSTING_TASK_WARNING, HOSTING_TASK_ERROR);
   $kept = array(HOSTING_TASK_SUCCESS, HOSTING_TASK_WARNING);
-  $items = array();
-  $named = FALSE;
   foreach (hosting_tasks_extra_platform_successor_runs(0, $ended, $platform->nid) as $row) {
     // Build newer version's own row as it always was: by its status.
     if ($row->site ? !hosting_tasks_extra_platform_successor_row_kept($row) : !in_array((int) $row->task_status, $kept, TRUE)) {
@@ -4753,42 +4910,19 @@ function hosting_tasks_extra_platform_successor_line($platform) {
     }
     $from = node_load($row->rid);
     if (is_object($from)) {
-      // A site is named only to a viewer who may see it: the build is
-      // offered to every client of the platform it came from.
-      $site = $row->site ? node_load($row->site) : FALSE;
-      $task_words = t('Build newer version');
-      if ($row->site) {
-        $task_words = (is_object($site) && node_access('view', $site)) ? t('the Upgrade of !site', array('!site' => l($site->title, 'node/' . $site->nid))) : t('an Upgrade');
-      }
-      // A build from the lock of the platform it came from says so.
-      $mode = db_query("SELECT value FROM {hosting_task_arguments} WHERE vid = :vid AND name = :name", array(
-        ':vid' => (int) $row->vid,
-        ':name' => $row->site ? 'build_mode' : 'mode',
-      ))->fetchField();
-      $link = l($from->title, 'node/' . $from->nid);
-      $items[] = t('Built by !task from !link on @date: @kind.', array(
-        '!task' => $task_words,
-        '!link' => ($mode === 'lock') ? t('the composer.lock of !platform', array('!platform' => $link)) : $link,
-        '@date' => format_date($row->executed ? $row->executed : $row->created, 'custom', 'Y-m-d'),
-        '@kind' => hosting_tasks_extra_platform_successor_kind($from, $platform),
-      ));
-      $named = TRUE;
+      $family['from'] = (object) array('platform' => $from, 'time' => $row->executed ? $row->executed : $row->created, 'row' => $row);
     }
     break;
   }
   // A row gone with its site: the build's own first Verify keeps where it
   // came from.
-  if (!$named && (int) $platform->platform_status === HOSTING_PLATFORM_ENABLED) {
+  if (!$family['from'] && (int) $platform->platform_status === HOSTING_PLATFORM_ENABLED) {
     $verify = db_query_range("SELECT f.value AS rid, t.executed FROM {hosting_task} t INNER JOIN {node} n ON n.vid = t.vid
         INNER JOIN {hosting_task_arguments} f ON f.vid = t.vid AND f.name = 'successor_from'
       WHERE t.rid = :rid AND t.task_type = 'verify' ORDER BY t.nid ASC", 0, 1, array(':rid' => (int) $platform->nid))->fetchObject();
     $from = $verify ? node_load((int) $verify->rid) : FALSE;
     if (is_object($from) && $from->type == 'platform') {
-      $items[] = t('Built from !link on @date: @kind.', array(
-        '!link' => l($from->title, 'node/' . $from->nid),
-        '@date' => format_date($verify->executed, 'custom', 'Y-m-d'),
-        '@kind' => hosting_tasks_extra_platform_successor_kind($from, $platform),
-      ));
+      $family['from'] = (object) array('platform' => $from, 'time' => $verify->executed, 'row' => FALSE);
     }
   }
   $n = 0;
@@ -4806,14 +4940,10 @@ function hosting_tasks_extra_platform_successor_line($platform) {
     }
     $built = node_load((int) $row->successor);
     if (is_object($built)) {
-      $items[] = t('!link built on @date: @kind.', array(
-        '!link' => l($built->title, 'node/' . $built->nid),
-        '@date' => format_date($row->executed ? $row->executed : $row->created, 'custom', 'Y-m-d'),
-        '@kind' => hosting_tasks_extra_platform_successor_kind($platform, $built),
-      ));
+      $family['built'][] = (object) array('platform' => $built, 'time' => $row->executed ? $row->executed : $row->created);
     }
   }
-  return implode('<br />', $items);
+  return $family;
 }
 
 /**
