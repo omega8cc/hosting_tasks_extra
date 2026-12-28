@@ -41,6 +41,11 @@ function drush_hosting_tasks_extra_pre_hosting_task() {
   if ($task->ref->type == 'site' && $task->task_type == 'migrate' && !empty($task->task_args['upgrade_strict'])) {
     $task->options['upgrade_strict'] = 1;
   }
+  // The Upgrade's way back is a Clone and still the same site, which takes its
+  // place again on Go back: it keeps the site's CiviCRM keys.
+  if ($task->ref->type == 'site' && $task->task_type == 'clone' && !empty($task->task_args['upgrade_run'])) {
+    $task->options['civicrm_keep_keys'] = 1;
+  }
   if ($task->ref->type == 'site' && $task->task_type == 'migrate') {
     hosting_tasks_extra_drupal_upgrade_migrate_start($task);
   }
@@ -287,7 +292,7 @@ function hosting_tasks_extra_drupal_upgrade_start($task) {
   // Kept on the row for what comes after: the platform the site left. It
   // is written now and not only by the save that ends the run, so a runner
   // that dies after the move does not lose it.
-  hosting_tasks_extra_task_args_keep($task, array('source_platform' => (int) $site->platform));
+  hosting_tasks_extra_task_args_keep($task, array('source_platform' => (int) $site->platform, 'copy_keys' => 'kept'));
   hosting_tasks_extra_drupal_upgrade_start_options($task, $site, $target_nid, $copy);
 }
 
@@ -399,6 +404,7 @@ function hosting_tasks_extra_drupal_upgrade_build_start($task, $site, $accounts)
   // platform it made, which the next run refuses beside.
   hosting_tasks_extra_task_args_keep($task, array(
     'source_platform' => (int) $site->platform,
+    'copy_keys' => 'kept',
     'successor' => (int) $made->nid,
     'successor_name' => $plan['title'],
     'successor_path' => $plan['folder'],
@@ -989,6 +995,13 @@ function hosting_tasks_extra_drupal_upgrade_return_start($task) {
   $task->options['return_new_title'] = preg_replace('/[^A-Za-z0-9._ -]/', '', $new->title);
   $task->options['return_old_title'] = preg_replace('/[^A-Za-z0-9._ -]/', '', $old->title);
   $task->options['return_when'] = $record['return_when'];
+  // Which CiviCRM keys the copy takes from the upgraded site: the site key
+  // alone where the Upgrade let the copy keep the four of the site, since the
+  // three others fit the copy's own database; all four where it did not, when
+  // the Clone had made up new ones, which fit nothing.
+  $kept = db_query_range("SELECT a.value FROM {hosting_task_arguments} a INNER JOIN {hosting_task} t ON t.vid = a.vid
+    WHERE t.nid = :nid AND a.name = :name ORDER BY a.vid DESC", 0, 1, array(':nid' => (int) $record['return_upgrade'], ':name' => 'copy_keys'))->fetchField();
+  $task->options['return_keys'] = ($kept === 'kept') ? 'site' : 'all';
   $task->options['return_copy_secs'] = hosting_tasks_extra_drupal_upgrade_copy_seconds($site->nid);
   $task->options['return_ceiling'] = (int) variable_get('hosting_task_runner_lock_max_hold', 28800);
   // Which of the two the panel holds as switched on: a step that is done

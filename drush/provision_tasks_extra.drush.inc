@@ -85,6 +85,7 @@ function provision_tasks_extra_drush_command() {
       'return_new_title' => 'The name of the upgraded site\'s platform, for the log.',
       'return_old_title' => 'The name of the copy\'s platform, for the log.',
       'return_when' => 'When the copy was made, for the log.',
+      'return_keys' => 'Which CiviCRM keys the copy takes from the upgraded site: "site", the site key alone, or "all" four.',
       'return_aside_on' => 'Set when the panel holds the upgraded site as switched on.',
       'return_copy_on' => 'Set when the panel holds the copy as switched on.',
       'return_copy_was_on' => 'Set when the copy was switched on before Go back began.',
@@ -3367,6 +3368,7 @@ function _provision_tasks_extra_return_plan() {
     'aside_on' => (bool) drush_get_option('return_aside_on', FALSE),
     'copy_on' => (bool) drush_get_option('return_copy_on', FALSE),
     'copy_was_on' => (bool) drush_get_option('return_copy_was_on', FALSE),
+    'keys' => (drush_get_option('return_keys', 'all') === 'site') ? 'site' : 'all',
     'no_copy' => '',
   );
   $server = d('@server_master');
@@ -3560,6 +3562,41 @@ function _provision_tasks_extra_return_stuck($plan, $why, $tail = '') {
 }
 
 /**
+ * Gives the copy the CiviCRM keys of the upgraded site, which is set aside.
+ *
+ * Other systems call the site with its site key, and CiviCRM encrypts stored
+ * passwords with its credential keys. Asked before the copy is switched on, so
+ * that its rename carries the keys on, and once more when it holds the name,
+ * for a run that was cut off before.
+ *
+ * @param array $plan
+ *   The run's plan.
+ * @param string $name
+ *   The name the copy has now.
+ *
+ * @return string
+ *   '' where the copy has the keys or needs none, else a note for the result.
+ */
+function _provision_tasks_extra_return_keys($plan, $name) {
+  $to = $plan['old_root'] . '/sites/' . $name . '/civicrm.settings.php';
+  if (!is_file($to) || !function_exists('_provision_civicrm_keys_carry')) {
+    // No CiviCRM in the copy.
+    return '';
+  }
+  $from = $plan['new_root'] . '/sites/' . $plan['aside'] . '/civicrm.settings.php';
+  $names = ($plan['keys'] === 'site') ? array('CIVICRM_SITE_KEY') : _provision_civicrm_key_names();
+  $said = _provision_civicrm_keys_carry($from, $to, $names);
+  if ($said === 'same') {
+    return '';
+  }
+  if ($said === 'carried') {
+    drush_log(dt('GOBACK/KEYS @name has the CiviCRM keys of the site again (@which).', array('@name' => $name, '@which' => implode(', ', $names))), 'ok');
+    return '';
+  }
+  return 'its CiviCRM keys could not be given to the site that serves again (' . $said . '), so other systems that call this CiviCRM may be refused and passwords stored in it may not be readable; the keys the site had are in civicrm.settings.php of ' . $plan['aside'];
+}
+
+/**
  * Implements the provision-drupal-upgrade-return command.
  *
  * Existing tasks as real task rows inside this one. The upgraded site is
@@ -3661,6 +3698,8 @@ function drush_provision_tasks_extra_provision_drupal_upgrade_return() {
     else {
       drush_log(dt('GOBACK/2 putting the copy back: @copy is switched on and renamed to @domain on @platform.', array('@copy' => $copy, '@domain' => $domain, '@platform' => $plan['old_title'])), 'ok');
       $leg = array('ok' => TRUE, 'codes' => array(), 'errors' => array(), 'log' => array());
+      // Said once, at the end, where it still holds then.
+      _provision_tasks_extra_return_keys($plan, $copy);
       if (!$plan['copy_on']) {
         $leg = _provision_tasks_extra_upgrade_leg('@' . $copy, 'enable', array($plan['marker'], 'return_step=2a'));
         $copy_enabled = $leg['ok'];
@@ -3746,6 +3785,10 @@ function drush_provision_tasks_extra_provision_drupal_upgrade_return() {
 
   if ($stage !== 'back' || !is_dir($plan['old_root'] . '/sites/' . $domain)) {
     return _provision_tasks_extra_return_stuck($plan, ($why !== '') ? $why : 'the steps ended without saying where ' . $domain . ' is');
+  }
+  $keys = _provision_tasks_extra_return_keys($plan, $domain);
+  if ($keys !== '') {
+    $notes[] = $keys;
   }
   $base = $domain . ' runs Drupal ' . $plan['old_release'] . ' on ' . $plan['old_title'] . ' again'
     . (($plan['when'] === '') ? '' : ', as it was at ' . $plan['when']);
