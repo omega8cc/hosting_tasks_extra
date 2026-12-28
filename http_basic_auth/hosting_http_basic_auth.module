@@ -267,6 +267,11 @@ function _hosting_http_basic_auth_queue_verify(array $nids) {
 function _hosting_http_basic_auth_verify_wide_sites() {
   $nids = NULL;
   try {
+    // Updates run without hook_init, and the access hooks of a task's save need
+    // the constants it defines.
+    if (!defined('HOSTING_ADMIN_CLIENT')) {
+      hosting_init();
+    }
     $nids = _hosting_http_basic_auth_wide_sites();
   }
   catch (Exception $e) {
