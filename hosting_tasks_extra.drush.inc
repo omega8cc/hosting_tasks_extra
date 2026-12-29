@@ -1264,6 +1264,11 @@ function hosting_tasks_extra_drupal_upgrade_return_settle($task, $record) {
   $domain = $record['return_domain'];
   $site = node_load($task->rid, NULL, TRUE);
   $copy = node_load($record['return_copy_nid'], NULL, TRUE);
+  // The copy got the site's CiviCRM key early in the run, however that ended:
+  // the panel does not know its key until a Verify has read it.
+  if (is_object($copy) && $copy->type == 'site' && function_exists('hosting_civicrm_sitekey_forget')) {
+    hosting_civicrm_sitekey_forget($copy->nid);
+  }
   if (!is_object($site) || $site->type != 'site') {
     return '';
   }
@@ -1272,6 +1277,9 @@ function hosting_tasks_extra_drupal_upgrade_return_settle($task, $record) {
     // Gone back. The site that is set aside first: while it still holds an
     // alias, the restored site cannot take it.
     hosting_tasks_extra_drupal_upgrade_return_apply($site, $record, TRUE);
+    if (function_exists('hosting_civicrm_sitekey_forget')) {
+      hosting_civicrm_sitekey_forget($site->nid);
+    }
     hosting_add_task($site->nid, 'verify');
     hosting_tasks_extra_drupal_upgrade_return_apply($copy, $record);
     // After both saves, which write the interval the site was loaded with.
