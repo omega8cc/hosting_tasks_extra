@@ -34,6 +34,26 @@ message for the HTTP basic authentication. Leaving this blank will do nothing,
 but if they are filled in then those credentials will be sent to the backend and
 required to access the site.
 
+Neither the username nor the password may be `0` or `null`: the panel and the
+backend read both as no value, and the form refuses them.
+
+What the password covers
+------------------------
+
+On Nginx, with a Provision that has `hook_provision_nginx_subdir_config()`, the
+password covers every name of the site, a `.nodns.` alias included, and the
+site's address in a subdirectory of a domain. Two kinds of request pass without
+it: the server's own scheduled cron call, and the check of a certificate
+authority.
+
+A domain's password also covers the sites in its subdirectories, except one with
+a password of its own. That site asks for its own username and password only:
+Nginx asks for one of the two, never for both.
+
+After each Verify of a site with a password the task reads the files it wrote.
+An address they do not cover is named in a warning, and the task ends in the
+state Warning. The members of a pack or cluster web server are not looked at.
+
 The password file
 -----------------
 

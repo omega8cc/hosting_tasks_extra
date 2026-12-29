@@ -1,5 +1,9 @@
 <?php
 
+/**
+ * How many cron runs try to queue the Verifies a change of the password lines asks for.
+ */
+define('HOSTING_HTTP_BASIC_AUTH_VERIFY_RUNS', 10);
 
 /**
  * Implements hook_form_alter().
@@ -12,7 +16,7 @@ function hosting_http_basic_auth_form_alter(&$form, $form_state, $form_id) {
       '#title' => t('HTTP Basic Authentication'),
       '#collapsed' => TRUE,
       '#collapsible' => TRUE,
-      '#description' => t('Specify a password to ensure that only people that know the specifed username and password can access the site.'),
+      '#description' => t('Specify a password to ensure that only people that know the specified username and password can access the site. On a domain that carries other sites in its subdirectories the password covers them too, unless one has a password of its own: that site then asks for its own username and password only.'),
     );
 
     $form['http_basic_auth']['http_basic_auth_username'] = array(
@@ -143,6 +147,17 @@ function hosting_http_basic_auth_node_delete($node) {
  */
 function hosting_http_basic_auth_node_validate($node) {
   if ($node->type == 'site') {
+    // The panel and the backend read these two words as no value at all: the
+    // site would be saved without a password and stay open.
+    $labels = array(
+      'http_basic_auth_username' => t('username'),
+      'http_basic_auth_password' => t('password'),
+    );
+    foreach ($labels as $field => $label) {
+      if (isset($node->$field) && in_array((string) $node->$field, array('0', 'null'), TRUE)) {
+        form_set_error($field, t('The @label may not be "0" or "null": the control panel reads either as no @label, and the site would stay open.', array('@label' => $label)));
+      }
+    }
     if (!empty($node->http_basic_auth_username) && empty($node->http_basic_auth_password)) {
       form_set_error('http_basic_auth_password', t('You must specify a password for the HTTP basic authentication.'));
     }
@@ -176,6 +191,164 @@ function hosting_http_basic_auth_node_validate($node) {
     if (isset($node->http_basic_auth_message) && $node->http_basic_auth_message === 'off') {
       form_set_error('http_basic_auth_message', t('The message may not be "off".'));
     }
+  }
+}
+
+/**
+ * The enabled sites whose rendered files a change of the password lines alters.
+ *
+ * Those with a password and a .nodns. alias or an address in a subdirectory,
+ * and those in a subdirectory of a domain whose own site has a password.
+ *
+ * @return array
+ *   Site node ids.
+ */
+function _hosting_http_basic_auth_wide_sites() {
+  if (!db_table_exists('hosting_site_alias')) {
+    return array();
+  }
+  $enabled = array(':enabled' => HOSTING_SITE_ENABLED);
+  $own = db_query("SELECT DISTINCT n.nid FROM {node} n
+    INNER JOIN {hosting_site} s ON s.vid = n.vid AND s.status = :enabled
+    INNER JOIN {hosting_http_basic_auth} w ON w.vid = n.vid AND w.username <> '' AND w.password <> ''
+    INNER JOIN {hosting_site_alias} a ON a.vid = n.vid
+    WHERE a.alias LIKE '%.nodns.%' OR a.alias LIKE '%/%'", $enabled)->fetchCol();
+  $under = db_query("SELECT DISTINCT n.nid FROM {node} n
+    INNER JOIN {hosting_site} s ON s.vid = n.vid AND s.status = :enabled
+    INNER JOIN {hosting_site_alias} a ON a.vid = n.vid AND a.alias LIKE '%/%'
+    INNER JOIN {node} d ON d.type = 'site' AND d.title = SUBSTRING_INDEX(a.alias, '/', 1)
+    INNER JOIN {hosting_site} ds ON ds.vid = d.vid AND ds.status = :enabled
+    INNER JOIN {hosting_http_basic_auth} w ON w.vid = d.vid AND w.username <> '' AND w.password <> ''", $enabled)->fetchCol();
+  return array_values(array_unique(array_merge($own, $under)));
+}
+
+/**
+ * Those of these sites that are still enabled.
+ *
+ * A site deleted or disabled since then needs no Verify: enabling it writes its
+ * files anew.
+ *
+ * @param array $nids
+ *   Site node ids.
+ *
+ * @return array
+ *   Site node ids.
+ */
+function _hosting_http_basic_auth_enabled_sites(array $nids) {
+  return db_query("SELECT n.nid FROM {node} n INNER JOIN {hosting_site} s ON s.vid = n.vid
+    WHERE s.status = :enabled AND n.nid IN (:nids)", array(':enabled' => HOSTING_SITE_ENABLED, ':nids' => $nids))->fetchCol();
+}
+
+/**
+ * Queue a Verify for each of these sites. Never throws.
+ *
+ * @param array $nids
+ *   Site node ids.
+ *
+ * @return array
+ *   The sites the panel did not take a Verify for.
+ */
+function _hosting_http_basic_auth_queue_verify(array $nids) {
+  $left = array();
+  // While it moves to its new version the panel takes no task.
+  $moving = function_exists('hosting_panel_is_moving') && hosting_panel_is_moving();
+  foreach ($nids as $nid) {
+    $taken = FALSE;
+    if (!$moving) {
+      try {
+        $taken = (bool) hosting_add_task($nid, 'verify');
+      }
+      catch (Exception $e) {
+        _hosting_http_basic_auth_log($e);
+      }
+      catch (Throwable $e) {
+        // PHP 7 and later: an Error is no Exception.
+        _hosting_http_basic_auth_log($e);
+      }
+      // A save that breaks late can leave its task in the queue.
+      $taken = $taken || _hosting_http_basic_auth_verify_is_due($nid);
+    }
+    if (!$taken) {
+      $left[] = $nid;
+    }
+  }
+  return $left;
+}
+
+/**
+ * Whether a Verify of this site waits or runs. Never throws.
+ */
+function _hosting_http_basic_auth_verify_is_due($nid) {
+  try {
+    return (bool) hosting_task_outstanding($nid, 'verify');
+  }
+  catch (Exception $e) {
+    _hosting_http_basic_auth_log($e);
+  }
+  catch (Throwable $e) {
+    _hosting_http_basic_auth_log($e);
+  }
+  return FALSE;
+}
+
+/**
+ * Queue the Verifies a change of the password lines asks for.
+ *
+ * The update calls this inside the panel's move to its new version, where an
+ * exception would undo the whole move: what breaks is logged. The sites without
+ * a Verify then stay in a variable, and cron tries again, but not for ever.
+ *
+ * @param array|null $nids
+ *   Site node ids, or NULL to find the sites first.
+ * @param int $run
+ *   Which cron run this is; 0 in the update.
+ */
+function _hosting_http_basic_auth_verify_sites($nids = NULL, $run = 0) {
+  $left = $nids;
+  try {
+    // Updates run without hook_init, and the access hooks of a task's save need
+    // the constants it defines.
+    if (!defined('HOSTING_ADMIN_CLIENT')) {
+      hosting_init();
+    }
+    $left = _hosting_http_basic_auth_queue_verify($nids === NULL ? _hosting_http_basic_auth_wide_sites() : _hosting_http_basic_auth_enabled_sites($nids));
+  }
+  catch (Exception $e) {
+    _hosting_http_basic_auth_log($e);
+  }
+  catch (Throwable $e) {
+    _hosting_http_basic_auth_log($e);
+  }
+  if ($left !== array() && $run < HOSTING_HTTP_BASIC_AUTH_VERIFY_RUNS) {
+    variable_set('hosting_http_basic_auth_verify', array('sites' => $left, 'run' => $run));
+    return;
+  }
+  variable_del('hosting_http_basic_auth_verify');
+  if ($left === NULL) {
+    watchdog('hosting_http_basic_auth', 'The sites that need a Verify after a change of the password lines could not be found in @runs cron runs, and cron no longer tries. Verify the sites with a password by hand.', array('@runs' => $run), WATCHDOG_ERROR);
+  }
+  elseif ($left) {
+    watchdog('hosting_http_basic_auth', 'No Verify could be queued in @runs cron runs for @count of the sites that need one after a change of the password lines, and cron no longer tries. Verify them by hand: node @nids.', array('@runs' => $run, '@count' => count($left), '@nids' => implode(', ', $left)), WATCHDOG_ERROR);
+  }
+}
+
+/**
+ * Log why a site could not be found or queued.
+ *
+ * @param Exception|Throwable $e
+ *   What was thrown.
+ */
+function _hosting_http_basic_auth_log($e) {
+  watchdog('hosting_http_basic_auth', 'A Verify after a change of the password lines could not be queued: @message', array('@message' => $e->getMessage()), WATCHDOG_ERROR);
+}
+
+/**
+ * Implements hook_cron().
+ */
+function hosting_http_basic_auth_cron() {
+  $kept = variable_get('hosting_http_basic_auth_verify', array());
+  if (!empty($kept)) {
+    _hosting_http_basic_auth_verify_sites($kept['sites'], $kept['run'] + 1);
   }
 }
 
