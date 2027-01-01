@@ -862,6 +862,7 @@ function _provision_tasks_extra_lock_classify($source, $target, $source_audit = 
   // The level.
   $level = 'none';
   $library_level = 'none';
+  $tooling = NULL;
   foreach ($changed as $name => $c) {
     $step = $c['step'];
     if ($c['drupal']) {
@@ -900,6 +901,15 @@ function _provision_tasks_extra_lock_classify($source, $target, $source_audit = 
       }
       $level = _provision_tasks_extra_lock_larger($level, $step);
       continue;
+    }
+    // A package of the tooling alone whose step cannot be told, such as the
+    // development branch of Drush's code generator, is listed and sets no
+    // level: what it does to the move is nothing a list is asked about.
+    if ($step === 'unknown') {
+      $tooling = ($tooling === NULL) ? _provision_tasks_extra_tooling_skip($source, $target) : $tooling;
+      if (isset($tooling[$name])) {
+        continue;
+      }
     }
     // A library. On one side only it is listed and sets no level.
     if ($step === 'side') {
@@ -1532,13 +1542,17 @@ function _provision_tasks_extra_codebase_kept($count, $gone) {
  *   How many modules added to core the site has switched on.
  * @param string $whose
  *   The words for the codebase of $source in the reason.
+ * @param string $source_root
+ *   The docroot of $source. A module or theme that left Drupal core goes on
+ *   as a project of its own name, so a project named as one that this core
+ *   still carries is no addition. '' where the tree is not at hand.
  *
  * @return string|null
  *   '' for the same codebase, the reason for another one, NULL when the locks
  *   cannot tell: one is missing, or one lists next to none of the modules the
  *   site runs, which are then in the tree by other means.
  */
-function _provision_tasks_extra_codebase_other($source, $target, $beside, $whose = "this site's platform") {
+function _provision_tasks_extra_codebase_other($source, $target, $beside, $whose = "this site's platform", $source_root = '') {
   if (empty($source['ok']) || empty($target['ok'])) {
     return NULL;
   }
@@ -1549,6 +1563,12 @@ function _provision_tasks_extra_codebase_other($source, $target, $beside, $whose
   $profile = array_search('drupal-profile', $new, TRUE);
   if ($profile !== FALSE) {
     return _provision_tasks_extra_codebase_text('it is built on ' . $profile, $whose);
+  }
+  foreach (($source_root === '') ? array() : array_keys($new) as $name) {
+    $short = (strpos($name, 'drupal/') === 0) ? substr($name, 7) : '';
+    if (preg_match('/^[a-z][a-z0-9_]*$/', $short) && (@is_dir($source_root . '/core/modules/' . $short) || @is_dir($source_root . '/core/themes/' . $short))) {
+      unset($new[$name]);
+    }
   }
   if (($count <= 2 && $beside > 5) || (!$theirs && $beside > 0)) {
     return NULL;
@@ -1575,11 +1595,12 @@ function _provision_tasks_extra_codebase_text($detail, $whose = "this site's pla
  * The order in which newer platforms that are not ready are shown.
  *
  * One a leftover of an earlier run alone keeps from being ready comes first;
- * Drupal 12, a pre-release and a platform the site was moved away from come
- * last; between them the newest, then the one that lacks least. For uasort().
+ * a major no site is taken to yet, one that takes a site from a later release
+ * only, a pre-release and a platform the site was moved away from come last;
+ * between them the newest, then the one that lacks least. For uasort().
  */
 function _provision_tasks_extra_upgrade_not_ready_order($a, $b) {
-  $rank = array('leftover' => 0, 'left' => 2, 'major' => 2, 'prerelease' => 2);
+  $rank = array('leftover' => 0, 'left' => 2, 'major' => 2, 'floor' => 2, 'prerelease' => 2);
   $ra = isset($rank[$a['rule']]) ? $rank[$a['rule']] : 1;
   $rb = isset($rank[$b['rule']]) ? $rank[$b['rule']] : 1;
   if ($ra !== $rb) {
@@ -1617,10 +1638,11 @@ function _provision_tasks_extra_release_is_stable($release) {
  * Why a codebase is no newer version for a site to move onto, or ''.
  *
  * A newer core release, or the same release with a lock that raises or adds
- * a package or changes a patch; a site below 10.3.0 does not go to 11;
- * nothing goes to 12 yet, so a move is one major up at most. A site on a
- * finished release is moved onto finished releases only; one on a
- * pre-release may go on to a newer pre-release.
+ * a package or changes a patch; a site below the release a major takes one
+ * from (_provision_tasks_extra_major_floor()) does not go to that major, so
+ * a move is one major up at most. A site on a finished release is moved onto
+ * finished releases only; one on a pre-release may go on to a newer
+ * pre-release.
  *
  * @param string $source
  *   The release the site runs.
@@ -1644,15 +1666,16 @@ function _provision_tasks_extra_upgrade_newer($source, $target, $diff) {
     return array('rule' => 'release', 'why' => 'the Upgrade is for Drupal 10 and later, and this is Drupal ' . ($s[0] < 10 ? $source : $target));
   }
   if (_provision_tasks_extra_major_refused($t)) {
-    return array('rule' => 'major', 'why' => 'the Upgrade does not take a site to Drupal 12 yet');
+    return array('rule' => 'major', 'why' => 'the Upgrade does not take a site to Drupal ' . $t[0] . ' yet');
   }
   if (version_compare($target, $source, '<')) {
     return array('rule' => 'older', 'why' => 'it carries Drupal ' . $target . ', older than the ' . $source . ' this site runs');
   }
-  // One major up at most: with 10 as the lowest source and 12 refused above,
-  // nothing else needs saying until 12 is let in.
-  if ($t[0] === 11 && $s[0] === 10 && version_compare($source, '10.3.0', '<')) {
-    return array('rule' => 'floor', 'why' => 'this site runs Drupal ' . $source . '; Drupal 11 takes a site from 10.3 or later. Move it to a Drupal 10.3 or later platform first (10.6 is the tested route), then upgrade');
+  // A floor above every release of the major two below keeps a move one
+  // major up at most.
+  $floor = _provision_tasks_extra_major_floor_why($source, $t[0]);
+  if ($floor !== '') {
+    return array('rule' => 'floor', 'why' => 'this site runs Drupal ' . $source . '; ' . $floor);
   }
   if (_provision_tasks_extra_release_is_stable($source) && !_provision_tasks_extra_release_is_stable($target)) {
     return array('rule' => 'prerelease', 'why' => 'it carries Drupal ' . $target . ', a pre-release, and this site runs the finished ' . $source);
@@ -1673,10 +1696,71 @@ function _provision_tasks_extra_upgrade_newer($source, $target, $diff) {
  *   _provision_tasks_extra_release_numbers() of the target.
  */
 function _provision_tasks_extra_major_refused($t) {
-  if ($t[0] >= 12) {
+  if ($t[0] >= 13) {
     return TRUE;
   }
   return FALSE;
+}
+
+/**
+ * The release a major takes a site from, as x.y, or '' where none is known.
+ *
+ * What the release notes of the major ask for. Core's own code stops less:
+ * 12's lets a site at 11.3 through.
+ */
+function _provision_tasks_extra_major_floor($major) {
+  $known = array(11 => '10.3', 12 => '11.5');
+  return isset($known[(int) $major]) ? $known[(int) $major] : '';
+}
+
+/**
+ * Whether a release is below the one a major takes a site from.
+ *
+ * A pre-release of the floor itself counts as below it.
+ */
+function _provision_tasks_extra_major_floor_below($source, $major) {
+  $floor = _provision_tasks_extra_major_floor($major);
+  $s = _provision_tasks_extra_release_numbers($source);
+  return $floor !== '' && $s !== FALSE && $s[0] < (int) $major && version_compare($source, $floor . '.0', '<');
+}
+
+/**
+ * Why a release is below the one a major takes a site from, and the way
+ * there, as a clause with no full stop; '' when it is not.
+ */
+function _provision_tasks_extra_major_floor_why($source, $major) {
+  $major = (int) $major;
+  if (!_provision_tasks_extra_major_floor_below($source, $major)) {
+    return '';
+  }
+  $floor = _provision_tasks_extra_major_floor($major);
+  $why = 'Drupal ' . $major . ' takes a site from ' . $floor . ' or later. ';
+  $ten = version_compare($source, '10.3.0', '<') ? 'Move it to a Drupal 10.3 or later platform first (10.6 is the tested route), then ' : '';
+  if ($major === 11) {
+    return $why . $ten . 'upgrade';
+  }
+  return $why . ($ten !== '' ? $ten . 'upgrade it to Drupal ' . $floor . ' or later, then to Drupal ' . $major
+    : 'Upgrade it to Drupal ' . $floor . ' or later first, then to Drupal ' . $major);
+}
+
+/**
+ * Why the next major release is not offered as a ready-made build of a
+ * platform, as a clause; '' when it may be.
+ *
+ * The sites of a platform run its release: where that is below what the
+ * next major takes a site from, none of them could follow the build. A typed
+ * constraint or a branch is not asked: a build moves no site.
+ *
+ * @param string $release
+ *   The release the platform carries.
+ */
+function _provision_tasks_extra_major_mode_refused($release) {
+  $n = _provision_tasks_extra_release_numbers($release);
+  if ($n === FALSE || !_provision_tasks_extra_major_floor_below($release, $n[0] + 1)) {
+    return '';
+  }
+  return 'this platform carries Drupal ' . $release . ', and Drupal ' . ($n[0] + 1) . ' takes a site from '
+    . _provision_tasks_extra_major_floor($n[0] + 1) . ' or later: build the newest Drupal ' . $n[0] . ' first';
 }
 
 /**
@@ -1754,9 +1838,12 @@ function _provision_tasks_extra_tooling_set($lock) {
   if (!isset($lock['requires']) || !is_array($lock['requires'])) {
     return $tools;
   }
+  // Drush's own code generator is named in the project only for its
+  // stability, where no release of it fits core's Symfony: that alone makes
+  // it no package of the code.
   $others = array();
   foreach (array_keys($lock['requires']) as $name) {
-    if (!isset($tools[$name]) && isset($packages[$name])) {
+    if (!isset($tools[$name]) && $name !== 'chi-teck/drupal-code-generator' && isset($packages[$name])) {
       $others[] = $name;
     }
   }
@@ -1791,7 +1878,8 @@ function _provision_tasks_extra_tooling_skip($source, $target) {
  * package of its code, or changes a patch, its tooling left out
  * (_provision_tasks_extra_tooling_skip()). A pre-release is no newer
  * version of a finished release, and a major no site is upgraded to yet is
- * not kept. No 10.3 floor: a build moves no site.
+ * not kept. The release a major takes a site from is not asked: a build moves
+ * no site.
  *
  * @param string $source_release
  *   The release of the platform it was built from.
@@ -1901,7 +1989,7 @@ function _provision_tasks_extra_constraint_major($constraint) {
  * The lowest PHP a Drupal major runs on, as x.y, or ''.
  *
  * Read from core's own requirement in a lock that carries that major's core,
- * else known: Drupal 10 needs 8.1, Drupal 11 needs 8.3.
+ * else known: Drupal 10 needs 8.1, Drupal 11 needs 8.3, Drupal 12 needs 8.5.
  *
  * @param int $major
  *   The Drupal major.
@@ -1916,7 +2004,7 @@ function _provision_tasks_extra_php_minimum($major, $lock = NULL) {
       return (int) $m[1] . '.' . (int) $m[2];
     }
   }
-  $known = array(10 => '8.1', 11 => '8.3');
+  $known = array(10 => '8.1', 11 => '8.3', 12 => '8.5');
   return isset($known[(int) $major]) ? $known[(int) $major] : '';
 }
 
@@ -2014,22 +2102,22 @@ function _provision_tasks_extra_build_marker($path) {
 }
 
 /**
- * Why a codebase's own Drush is known to be unable to start, or ''.
+ * What Composer recorded as installed in a project folder.
  *
- * One case, read from what Composer recorded: consolidation/robo 5.2.1 to
- * 5.2.3 calls a Symfony Console 7.4 method and dies at start on an older
- * Console. Nothing is run.
+ * @param string $app
+ *   The folder that holds vendor/.
+ *
+ * @return array|bool
+ *   name => version, without a leading v; FALSE when there is no record or it
+ *   cannot be read.
  */
-function _provision_tasks_extra_drush_cannot_start($root) {
-  $app = _provision_tasks_extra_app_root($root);
+function _provision_tasks_extra_installed($app) {
   $text = ($app === '') ? FALSE : _provision_tasks_extra_read_plain($app . '/vendor/composer/installed.json');
-  if ($text === FALSE) {
-    return '';
-  }
-  $info = json_decode($text, TRUE);
+  $info = ($text === FALSE) ? NULL : json_decode($text, TRUE);
   if (!is_array($info)) {
-    return '';
+    return FALSE;
   }
+  // Composer 2 wraps the list in "packages"; Composer 1 wrote the list.
   $packages = (isset($info['packages']) && is_array($info['packages'])) ? $info['packages'] : $info;
   $have = array();
   foreach ($packages as $package) {
@@ -2037,6 +2125,152 @@ function _provision_tasks_extra_drush_cannot_start($root) {
       $have[$package['name']] = ltrim($package['version'], 'vV');
     }
   }
+  return $have;
+}
+
+/**
+ * The drush/drush Composer recorded in a project folder: its version, '' for
+ * none, FALSE when the record cannot be read.
+ */
+function _provision_tasks_extra_drush_recorded($app) {
+  $have = _provision_tasks_extra_installed($app);
+  if ($have === FALSE) {
+    return FALSE;
+  }
+  return isset($have['drush/drush']) ? $have['drush/drush'] : '';
+}
+
+/**
+ * The major of a drush/drush version as Composer records it (15.0.1,
+ * 15.x-dev, dev-15.x), 0 when it names none (dev-main).
+ */
+function _provision_tasks_extra_drush_major($version) {
+  $m = array();
+  return preg_match('/^(?:dev-)?v?([0-9]+)\./', (string) $version, $m) ? (int) $m[1] : 0;
+}
+
+/**
+ * Why a codebase's Drush does not run the database updates of a move onto
+ * its release, as a clause; '' when it does.
+ *
+ * Drupal 12's run under a finished Drush 15 or newer alone; of a codebase
+ * below 12 nothing is asked here.
+ *
+ * @param string $version
+ *   The drush/drush it has, '' for none.
+ * @param string $release
+ *   The Drupal release it carries.
+ */
+function _provision_tasks_extra_drush_refused($version, $release) {
+  $numbers = _provision_tasks_extra_release_numbers($release);
+  if ($numbers === FALSE || $numbers[0] < 12) {
+    return '';
+  }
+  $version = ltrim((string) $version, 'vV');
+  $need = 'Drupal ' . $numbers[0] . ' runs its database updates under Drush 15';
+  if ($version === '') {
+    return 'it has no Drush of its own, and ' . $need;
+  }
+  $major = _provision_tasks_extra_drush_major($version);
+  if ($major > 0 && $major < 15) {
+    return 'its Drush is ' . $version . ', and ' . $need;
+  }
+  if (!_provision_tasks_extra_release_is_stable($version)) {
+    return 'its Drush ' . $version . ' is no finished release, and ' . $need . '.0.0 or newer';
+  }
+  return '';
+}
+
+/**
+ * What to do about a Drush that does not run Drupal 12's database updates,
+ * as a sentence with no full stop.
+ *
+ * A Verify adds a Drush only to a codebase that has none.
+ *
+ * @param string $version
+ *   The drush/drush it has, '' for none.
+ */
+function _provision_tasks_extra_drush_advice($version) {
+  if ((string) $version === '') {
+    return 'Verify the platform, or require drush/drush ^15 and chi-teck/drupal-code-generator ^4@dev in its project';
+  }
+  return 'Require drush/drush ^15 and chi-teck/drupal-code-generator ^4@dev in its project';
+}
+
+/**
+ * Why a codebase cannot run the database updates of a move onto it.
+ *
+ * Asked before a site is copied, and of a build before it is kept. Drupal 12
+ * is asked for everything its updates need. Below 12 only a Drush 15 that
+ * core's own command line cannot start is refused: for an older one the move
+ * itself unlocks the codebase and looks again.
+ *
+ * @param string $release
+ *   The Drupal release the codebase carries.
+ * @param string|bool $version
+ *   Its drush/drush, '' for none, FALSE when Composer's record cannot be read.
+ * @param array|null $cli
+ *   provision's _provision_codebase_cli() of it, NULL from a provision that
+ *   has no such reader.
+ *
+ * @return array
+ *   'why', a clause, '' when nothing stands in the way; 'advice', what to do
+ *   about it, '' where the owner of the codebase can do nothing.
+ */
+function _provision_tasks_extra_updates_refused($release, $version, $cli) {
+  $numbers = _provision_tasks_extra_release_numbers($release);
+  $twelve = ($numbers !== FALSE && $numbers[0] >= 12);
+  $again = 'Run composer install in its project, or build it again';
+  if ($twelve) {
+    if (!is_array($cli)) {
+      return array('why' => 'this server does not run the database updates of Drupal ' . $numbers[0] . ' yet; that comes with the next system upgrade', 'advice' => '');
+    }
+    if ($version === FALSE) {
+      return array('why' => 'what Composer installed in it cannot be read (vendor/composer/installed.json), and Drupal ' . $numbers[0] . ' runs its database updates under Drush 15', 'advice' => $again);
+    }
+    $why = _provision_tasks_extra_drush_refused($version, $release);
+    if ($why !== '') {
+      return array('why' => $why, 'advice' => _provision_tasks_extra_drush_advice($version));
+    }
+  }
+  if (is_array($cli) && $cli['kind'] === 'none' && ($twelve || _provision_tasks_extra_drush_major($version) >= 15)) {
+    return array('why' => 'it cannot run database updates: ' . $cli['why'], 'advice' => $again);
+  }
+  return array('why' => '', 'advice' => '');
+}
+
+/**
+ * Why a Go back cannot set the upgraded site aside, by PHP: a clause.
+ *
+ * A site's own line in multi-fpm.info names one site. The name the upgraded
+ * site is set aside under has none, so there the platform's line counts,
+ * else the account's default.
+ *
+ * @param string $said
+ *   What the check of the PHP said; it names the line to add where one helps.
+ * @param string $aside
+ *   The name the upgraded site would get.
+ * @param string $title
+ *   The name of its platform.
+ */
+function _provision_tasks_extra_return_php_why($said, $aside, $title) {
+  $why = 'the upgraded site is set aside as ' . $aside . ', a name with no PHP line of its own, and the PHP it would get is too old for ' . $title;
+  $m = array();
+  if (preg_match('#add the line "([^"\s]+ [0-9]\.[0-9])" to (~/static/control/(?:fpm|cli)-per-platform\.info)#', (string) $said, $m)) {
+    return $why . '. Add the line "' . $m[1] . '" to ' . $m[2] . ', wait a few minutes, then press Go back again';
+  }
+  return $why . ' (see above)';
+}
+
+/**
+ * Why a codebase's own Drush is known to be unable to start, or ''.
+ *
+ * One case, read from what Composer recorded: consolidation/robo 5.2.1 to
+ * 5.2.3 calls a Symfony Console 7.4 method and dies at start on an older
+ * Console. Nothing is run.
+ */
+function _provision_tasks_extra_drush_cannot_start($root) {
+  $have = _provision_tasks_extra_installed(_provision_tasks_extra_app_root($root));
   if (!isset($have['consolidation/robo'], $have['symfony/console'])) {
     return '';
   }
@@ -2879,9 +3113,10 @@ function _provision_tasks_extra_database_floor_text($floor, $target_release) {
     $parts[] = $name . ' is at update ' . (int) $pair[0] . ', the new code needs ' . (int) $pair[1];
   }
   $numbers = _provision_tasks_extra_release_numbers($target_release);
+  $route = ($numbers !== FALSE && $numbers[0] >= 12) ? 'Drupal 11.5 or later platform first' : 'Drupal 10.3 or later platform first (10.6 is the tested route)';
   return "this site's database is too old for Drupal " . ($numbers === FALSE ? $target_release : $numbers[0]) . ': '
     . _provision_tasks_extra_upgrade_names($parts)
-    . '. Migrate the site onto another Drupal 10.3 or later platform first (10.6 is the tested route): the Migrate runs its database updates. Then upgrade. If the site changed since it was last verified (its updates were run, or a backup was restored), verify it and try again';
+    . '. Migrate the site onto another ' . $route . ': the Migrate runs its database updates. Then upgrade. If the site changed since it was last verified (its updates were run, or a backup was restored), verify it and try again';
 }
 
 /**

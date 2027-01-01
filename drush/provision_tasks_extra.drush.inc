@@ -1729,6 +1729,26 @@ function _provision_tasks_extra_upgrade_run_alive($task_nid, $pid) {
 }
 
 /**
+ * Why a codebase cannot run the database updates of a move onto it, by what
+ * provision reads of it: the one question the Upgrade asks of its target and
+ * a build is asked before it is kept.
+ *
+ * The folder that holds vendor/ is found as the move finds it.
+ *
+ * @return array
+ *   _provision_tasks_extra_updates_refused().
+ */
+function _provision_tasks_extra_updates_why($root, $release) {
+  // An older copy of the rules takes no site to Drupal 12 and asks nothing.
+  if (!function_exists('_provision_tasks_extra_updates_refused')) {
+    return array('why' => '', 'advice' => '');
+  }
+  $app = function_exists('findAppRoot') ? (string) findAppRoot($root) : '';
+  $cli = function_exists('_provision_codebase_cli') ? _provision_codebase_cli($app, $root) : NULL;
+  return _provision_tasks_extra_updates_refused($release, ($app === '') ? '' : _provision_tasks_extra_drush_recorded($app), $cli);
+}
+
+/**
  * Checks an Upgrade before anything is made.
  *
  * @return array|string
@@ -1825,8 +1845,13 @@ function _provision_tasks_extra_upgrade_plan() {
     return $too_old;
   }
 
-  // V4: a Drush of its own, and not one known to die at start. It is not
-  // run here: a locked codebase can run its Drush only inside the move.
+  // V4: a Drush of its own that runs this release's database updates, and not
+  // one known to die at start. It is not run here: a locked codebase can run
+  // its Drush only inside the move.
+  $updates = _provision_tasks_extra_updates_why($target_root, $target_release);
+  if ($updates['why'] !== '') {
+    return ($updates['advice'] === '') ? $updates['why'] : $target_title . ': ' . $updates['why'] . '. ' . $updates['advice'];
+  }
   $app = _provision_tasks_extra_app_root($target_root);
   $has_drush = ($app !== '')
     ? _provision_codebase_has_drush($app)
@@ -2438,7 +2463,14 @@ function _provision_tasks_extra_upgrade_why($leg) {
     if (strpos($text, 'cannot start') !== FALSE) {
       return "the new platform's own Drush cannot start";
     }
-    // The updates ran; only Drupal's requirements check failed before them.
+    // Drush 15 stops at Drupal's requirements check and runs nothing.
+    if (strpos($text, "stopped at Drupal's requirements check") !== FALSE) {
+      return "Drupal's requirements check stopped the database updates on the new platform before any of them ran (the [error] lines above name the cause)";
+    }
+    if (strpos($text, 'could not start this site on the new platform, so no database update ran') !== FALSE) {
+      return "Drupal's own command could not start this site on the new platform, so no database update ran";
+    }
+    // Under an older Drush the updates ran; only the check before them failed.
     if (strpos($text, 'requirements check reported errors') !== FALSE) {
       return "Drupal's requirements check reported errors on the new platform (its database updates ran)";
     }
@@ -3283,6 +3315,9 @@ function _provision_tasks_extra_return_why($leg, $what, $target) {
   if (in_array('PROVISION_INSUFFICIENT_SPACE', $leg['codes'], TRUE) || in_array('PROVISION_INSUFFICIENT_INODES', $leg['codes'], TRUE)) {
     return 'the disk was too full to rename ' . $what . ' (see above)';
   }
+  if (in_array('PROVISION_CLI_PHP_TARGET', $leg['codes'], TRUE)) {
+    return 'the PHP that ' . $target . ' would get is too old for the platform ' . $what . ' is on (see above)';
+  }
   if (in_array('HOSTING_TASK_LOAD_FAILED', $leg['codes'], TRUE) || in_array('HOSTING_INVALID_TASK', $leg['codes'], TRUE)) {
     return 'the panel could not start the step for ' . $what . ' (see above)';
   }
@@ -3423,6 +3458,16 @@ function _provision_tasks_extra_return_plan() {
     $taken = $new_root . '/sites/' . $aside;
     if (file_exists($taken) || is_link($taken)) {
       return 'the name the upgraded site would be kept under, ' . $aside . ', is taken on ' . $new_title . ' (' . $taken . ')';
+    }
+    // The first rename asks this too, by then with the site down: the site's
+    // own PHP line does not follow it to the new name. Only here: a run that
+    // finishes an earlier one has that rename behind it.
+    if (function_exists('provision_cli_php_target_preflight') && !provision_cli_php_target_preflight('migrate', $opt['return_new'], '@' . $aside)) {
+      $said = drush_get_error_log();
+      $said = isset($said['PROVISION_CLI_PHP_TARGET']) ? implode(' ', (array) $said['PROVISION_CLI_PHP_TARGET']) : '';
+      return function_exists('_provision_tasks_extra_return_php_why')
+        ? _provision_tasks_extra_return_php_why($said, $aside, $new_title)
+        : $new_title . ' cannot run ' . $aside . ' on its PHP version (see above)';
     }
     $renames[] = array('path' => $new_root . '/sites/' . $domain, 'root' => $new_root);
   }
@@ -4552,6 +4597,10 @@ function _provision_tasks_extra_successor_gate(&$plan) {
   if (empty($lock['ok'])) {
     return 'the build has ' . $lock['why'];
   }
+  $updates = _provision_tasks_extra_updates_why($root, $release);
+  if ($updates['why'] !== '') {
+    return $updates['why'];
+  }
   $app = _provision_tasks_extra_app_root($root);
   $has = ($app !== '')
     ? _provision_codebase_has_drush($app)
@@ -4563,7 +4612,7 @@ function _provision_tasks_extra_successor_gate(&$plan) {
   if ($dead !== '') {
     return 'its own Drush cannot start: ' . $dead;
   }
-  $other = _provision_tasks_extra_codebase_other($plan['source_lock'], $lock, 0, 'the platform it was built from');
+  $other = _provision_tasks_extra_codebase_other($plan['source_lock'], $lock, 0, 'the platform it was built from', $plan['source_root']);
   if ($other === NULL) {
     return 'its composer.lock cannot be compared with the one of the platform it was built from';
   }
