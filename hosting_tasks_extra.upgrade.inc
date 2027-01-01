@@ -2263,8 +2263,11 @@ function _provision_tasks_extra_updates_refused($release, $version, $cli) {
 function _provision_tasks_extra_name_php_why($said, $what, $name, $title, $again) {
   $why = $what . ' as ' . $name . ', a name with no PHP line of its own, and the PHP it would get is too old for ' . $title;
   $m = array();
-  if (preg_match('#add the line "([^"\s]+ [0-9]\.[0-9])" to (~/static/control/(?:fpm|cli)-per-platform\.info)#', (string) $said, $m)) {
-    return $why . '. Add the line "' . $m[1] . '" to ' . $m[2] . ', wait a few minutes, then ' . $again;
+  if (preg_match('#add the line "([^"\s]+ [0-9]\.[0-9])" to (~/static/control/(fpm|cli)-per-platform\.info)#', (string) $said, $m)) {
+    // The command line reads its file at every command. The web server gets a
+    // change at most once in 15 minutes, on a pass made every 3.
+    $wait = ($m[3] === 'fpm') ? ', wait until the web server has it (up to 18 minutes), then ' : ', then ';
+    return $why . '. Add the line "' . $m[1] . '" to ' . $m[2] . $wait . $again;
   }
   return $why . ' (see above)';
 }
