@@ -808,7 +808,9 @@ function hosting_tasks_extra_drupal_upgrade_other($core_profile, $modules, $sour
   return _provision_tasks_extra_codebase_other(
     hosting_tasks_extra_drupal_upgrade_lock($source_root),
     hosting_tasks_extra_drupal_upgrade_lock($target_root),
-    count(_provision_tasks_extra_modules_beside_core($modules, $source_root))
+    count(_provision_tasks_extra_modules_beside_core($modules, $source_root)),
+    "this site's platform",
+    $source_root
   );
 }
 
@@ -1162,6 +1164,18 @@ function _hosting_tasks_extra_drupal_upgrade_target($site, $platform, $source_ro
     $entry['why'] = "its own Drush cannot start (" . $dead . '). Rebuild the platform, or require consolidation/robo 5.1.1 in it';
     $entry['rule'] = 'drush';
     return $entry;
+  }
+  // Drupal 12's database updates need a finished Drush 15. A record the panel
+  // cannot read is left to the run.
+  $numbers = _provision_tasks_extra_release_numbers($entry['release']);
+  if ($numbers !== FALSE && $numbers[0] >= 12 && function_exists('_provision_tasks_extra_drush_refused')) {
+    $drush = _provision_tasks_extra_drush_recorded(_provision_tasks_extra_app_root($target_root));
+    $why = ($drush === FALSE) ? '' : _provision_tasks_extra_drush_refused($drush, $entry['release']);
+    if ($why !== '') {
+      $entry['why'] = $why . '. ' . _provision_tasks_extra_drush_advice($drush);
+      $entry['rule'] = 'drush';
+      return $entry;
+    }
   }
   // Rule 7, the database half.
   $floor = _provision_tasks_extra_database_floor($modules, $source_root, $target_root);
@@ -2561,7 +2575,9 @@ function hosting_tasks_extra_drupal_upgrade_all_build_verdict($site_nid, $accoun
   if ($busy !== '') {
     return t('Busy: a @type task is waiting or running', array('@type' => $busy));
   }
-  $refused = hosting_tasks_extra_drupal_upgrade_build_refused($site, $source);
+  // What the platform's own release withholds is the same for every site and
+  // stands under the choices.
+  $refused = array_diff_assoc(hosting_tasks_extra_drupal_upgrade_build_refused($site, $source), hosting_tasks_extra_platform_successor_refused_floor(node_load($site->platform), array()));
   if ($refused) {
     return t('Judged once the build is kept; not by @modes: @why', array(
       '@modes' => implode(', ', array_keys($refused)),
@@ -3860,8 +3876,28 @@ function hosting_tasks_extra_drupal_upgrade_site_modes($site) {
 }
 
 /**
- * The template Modes the site's two lists refuse before a build: mode =>
- * why. A Mode of core's templates tells the kind of move beforehand.
+ * The Modes of core's templates refused so far, with the next major release
+ * added where the platform's own release is below what that major takes a site
+ * from: its sites could not follow the build.
+ *
+ * @param array $refused
+ *   mode => why. A reason the list gave stays.
+ */
+function hosting_tasks_extra_platform_successor_refused_floor($platform, $refused) {
+  if (!isset($refused['major']) && function_exists('_provision_tasks_extra_major_mode_refused')) {
+    $why = _provision_tasks_extra_major_mode_refused(hosting_tasks_extra_platform_release($platform));
+    if ($why !== '') {
+      $refused['major'] = $why;
+    }
+  }
+  return $refused;
+}
+
+/**
+ * The template Modes refused before a build, for a site: mode => why.
+ *
+ * By the site's two lists, a Mode of core's templates telling the kind of move
+ * beforehand, and by the release the platform carries.
  */
 function hosting_tasks_extra_drupal_upgrade_build_refused($site, $source) {
   $platform = node_load($site->platform);
@@ -3878,7 +3914,7 @@ function hosting_tasks_extra_drupal_upgrade_build_refused($site, $source) {
       $refused[$mode] = $why;
     }
   }
-  return $refused;
+  return hosting_tasks_extra_platform_successor_refused_floor($platform, $refused);
 }
 
 /**
@@ -4103,7 +4139,8 @@ function hosting_tasks_extra_platform_successor_list_words($platform) {
 }
 
 /**
- * The Modes of core's templates a platform's line refuses: mode => why.
+ * The Modes of core's templates refused before a build: mode => why, by the
+ * platform's line and by the release it carries.
  */
 function hosting_tasks_extra_platform_successor_refused($platform, $source) {
   $refused = array();
@@ -4117,7 +4154,7 @@ function hosting_tasks_extra_platform_successor_refused($platform, $source) {
       $refused[$mode] = $why;
     }
   }
-  return $refused;
+  return hosting_tasks_extra_platform_successor_refused_floor($platform, $refused);
 }
 
 /**
@@ -4465,8 +4502,9 @@ function hosting_tasks_extra_platform_successor_plan($platform, $args, $account 
       $out['why'] = 'the version: ' . $made['why'];
       return $out;
     }
-    // The platform's line governs the build: a Mode of core's templates
-    // tells its kind beforehand.
+    // The platform's line governs the build, and its release says whether
+    // its sites could follow one of the next major: a Mode of core's
+    // templates tells both beforehand.
     $refused = hosting_tasks_extra_platform_successor_refused($platform, $source);
     if (isset($refused[$mode])) {
       $out['why'] = $refused[$mode];
@@ -4609,7 +4647,8 @@ function hosting_task_platform_successor_form($node) {
  * @param array $visible
  *   A #states condition every field also needs to be shown, or array().
  * @param array $refused
- *   Mode => why, for the Modes a list refuses: left out, the reasons said.
+ *   Mode => why, for the Modes refused before a build: left out, the reasons
+ *   said.
  * @param int $weight
  *   The weight of the first field.
  * @param array|NULL $site_modes

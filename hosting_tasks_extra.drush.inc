@@ -386,14 +386,9 @@ function hosting_tasks_extra_drupal_upgrade_build_start($task, $site, $accounts)
   if (isset($task->task_args['build_from']) && (int) $task->task_args['build_from'] !== (int) $site->platform) {
     return hosting_tasks_extra_drupal_upgrade_refuse('this site is on another platform than the one the build was chosen for; open the Upgrade again');
   }
-  // The build's PHP, asked as the build will ask it, before anything is made.
-  if ($plan['major'] > 0) {
-    $numbers = _provision_tasks_extra_release_numbers($plan['release']);
-    $floor = _provision_tasks_extra_php_minimum($plan['major'], ($numbers && $numbers[0] === $plan['major']) ? $lock : NULL);
-    $why = _provision_tasks_extra_build_php_why(_provision_tasks_extra_build_php($plan['folder']), $floor, $plan['major']);
-    if ($why !== '') {
-      return hosting_tasks_extra_drupal_upgrade_refuse($why);
-    }
+  $why = hosting_tasks_extra_platform_successor_php_why($plan, $lock);
+  if ($why !== '') {
+    return hosting_tasks_extra_drupal_upgrade_refuse($why);
   }
   $copy = hosting_site_clean_domain('back-' . $task->nid . '.temp.' . hosting_tasks_extra_drupal_upgrade_site_name($site));
   if (!_hosting_valid_fqdn($copy) || !hosting_domain_allowed($copy) || hosting_get_site_by_url($copy)) {
@@ -1337,6 +1332,24 @@ function hosting_tasks_extra_platform_successor_refuse($why, $tail = 'Nothing wa
 }
 
 /**
+ * Why the PHP a build would run on is too old for the Drupal major it asks
+ * for, or '': asked as the build will ask it, before anything is made.
+ *
+ * @param array $plan
+ *   hosting_tasks_extra_platform_successor_plan(). A 'major' of 0 names none.
+ * @param array $lock
+ *   _provision_tasks_extra_lock_load() of the platform it is built from.
+ */
+function hosting_tasks_extra_platform_successor_php_why($plan, $lock) {
+  if ($plan['major'] < 1) {
+    return '';
+  }
+  $numbers = _provision_tasks_extra_release_numbers($plan['release']);
+  $floor = _provision_tasks_extra_php_minimum($plan['major'], ($numbers && $numbers[0] === $plan['major']) ? $lock : NULL);
+  return _provision_tasks_extra_build_php_why(_provision_tasks_extra_build_php($plan['folder']), $floor, $plan['major']);
+}
+
+/**
  * Starts a Build newer version: every check again, then the new platform.
  *
  * The new node is made here, under the queue's lock and after every check
@@ -1407,6 +1420,11 @@ function hosting_tasks_extra_platform_successor_start($task) {
   $lock = _provision_tasks_extra_lock_load(_provision_tasks_extra_docroot($platform->publish_path));
   if (empty($lock['ok'])) {
     return hosting_tasks_extra_platform_successor_refuse('the platform it is built from has ' . $lock['why']);
+  }
+  // An older copy of the rules, loaded while the panel moves, cannot ask.
+  $why = hosting_tasks_extra_build_include() ? hosting_tasks_extra_platform_successor_php_why($plan, $lock) : '';
+  if ($why !== '') {
+    return hosting_tasks_extra_platform_successor_refuse($why);
   }
   $made = hosting_tasks_extra_platform_successor_make($platform, $plan);
   if (is_string($made)) {
