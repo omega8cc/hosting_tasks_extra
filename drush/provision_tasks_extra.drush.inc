@@ -1749,6 +1749,23 @@ function _provision_tasks_extra_updates_why($root, $release) {
 }
 
 /**
+ * Why a name of a task's own making cannot run on a platform's PHP, or '':
+ * asked the way the Clone or the rename itself will ask it.
+ *
+ * It raises an error where the answer is no: only for a refusal.
+ */
+function _provision_tasks_extra_name_php($task, $platform, $what, $name, $title, $again) {
+  if (!function_exists('provision_cli_php_target_preflight') || provision_cli_php_target_preflight($task, $platform, '@' . $name)) {
+    return '';
+  }
+  $said = drush_get_error_log();
+  $said = isset($said['PROVISION_CLI_PHP_TARGET']) ? implode(' ', (array) $said['PROVISION_CLI_PHP_TARGET']) : '';
+  return function_exists('_provision_tasks_extra_name_php_why')
+    ? _provision_tasks_extra_name_php_why($said, $what, $name, $title, $again)
+    : $title . ' cannot run ' . $name . ' on its PHP version (see above)';
+}
+
+/**
  * Checks an Upgrade before anything is made.
  *
  * @return array|string
@@ -1899,6 +1916,12 @@ function _provision_tasks_extra_upgrade_plan() {
   // V5: the target's PHP, asked the way the move will ask.
   if (function_exists('provision_cli_php_target_preflight') && !provision_cli_php_target_preflight('migrate', $opt['upgrade_target'])) {
     return $target_title . ' cannot run this site on its PHP version (see above)';
+  }
+  // The way-back copy gets a name the site's own PHP line does not reach, on
+  // the platform the site is on now: its Clone would be refused by this.
+  $why = _provision_tasks_extra_name_php('clone', '@' . ltrim((string) $site->platform->name, '@'), 'the way-back copy is made', $copy, $source_title, 'start again');
+  if ($why !== '') {
+    return $why;
   }
   // V6: each leg's own space check, each alone.
   if (function_exists('provision_copy_task_space_preflight')) {
@@ -3459,15 +3482,12 @@ function _provision_tasks_extra_return_plan() {
     if (file_exists($taken) || is_link($taken)) {
       return 'the name the upgraded site would be kept under, ' . $aside . ', is taken on ' . $new_title . ' (' . $taken . ')';
     }
-    // The first rename asks this too, by then with the site down: the site's
-    // own PHP line does not follow it to the new name. Only here: a run that
-    // finishes an earlier one has that rename behind it.
-    if (function_exists('provision_cli_php_target_preflight') && !provision_cli_php_target_preflight('migrate', $opt['return_new'], '@' . $aside)) {
-      $said = drush_get_error_log();
-      $said = isset($said['PROVISION_CLI_PHP_TARGET']) ? implode(' ', (array) $said['PROVISION_CLI_PHP_TARGET']) : '';
-      return function_exists('_provision_tasks_extra_return_php_why')
-        ? _provision_tasks_extra_return_php_why($said, $aside, $new_title)
-        : $new_title . ' cannot run ' . $aside . ' on its PHP version (see above)';
+    // The site's own PHP line does not follow it to the new name. The first
+    // rename asks the same and would only end as one that did not go through.
+    // Only here: a run that finishes an earlier one has that rename behind it.
+    $why = _provision_tasks_extra_name_php('migrate', $opt['return_new'], 'the upgraded site is set aside', $aside, $new_title, 'press Go back again');
+    if ($why !== '') {
+      return $why;
     }
     $renames[] = array('path' => $new_root . '/sites/' . $domain, 'root' => $new_root);
   }

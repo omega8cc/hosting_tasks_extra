@@ -2575,7 +2575,9 @@ function hosting_tasks_extra_drupal_upgrade_all_build_verdict($site_nid, $accoun
   if ($busy !== '') {
     return t('Busy: a @type task is waiting or running', array('@type' => $busy));
   }
-  $refused = hosting_tasks_extra_drupal_upgrade_build_refused($site, $source);
+  // What the platform's own release withholds is the same for every site and
+  // stands under the choices.
+  $refused = array_diff_assoc(hosting_tasks_extra_drupal_upgrade_build_refused($site, $source), hosting_tasks_extra_platform_successor_refused_floor(node_load($site->platform), array()));
   if ($refused) {
     return t('Judged once the build is kept; not by @modes: @why', array(
       '@modes' => implode(', ', array_keys($refused)),

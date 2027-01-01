@@ -904,8 +904,9 @@ function _provision_tasks_extra_lock_classify($source, $target, $source_audit = 
     }
     // A package of the tooling alone whose step cannot be told, such as the
     // development branch of Drush's code generator, is listed and sets no
-    // level: what it does to the move is nothing a list is asked about.
-    if ($step === 'unknown') {
+    // level: what it does to the move is nothing a list is asked about. Drush
+    // itself counts as before: one that crosses a major is a major step.
+    if ($step === 'unknown' && $name !== 'drush/drush') {
       $tooling = ($tooling === NULL) ? _provision_tasks_extra_tooling_skip($source, $target) : $tooling;
       if (isset($tooling[$name])) {
         continue;
@@ -1690,7 +1691,9 @@ function _provision_tasks_extra_upgrade_newer($source, $target, $diff) {
  * Whether a target major is one no site is upgraded to yet.
  *
  * The one test the Upgrade and Build newer version both make, so letting
- * a major in moves both.
+ * a major in moves both. A major let in here needs the release it takes a
+ * site from in _provision_tasks_extra_major_floor(), which is what keeps a
+ * move one major up at most, and its PHP in _provision_tasks_extra_php_minimum().
  *
  * @param array $t
  *   _provision_tasks_extra_release_numbers() of the target.
@@ -2240,24 +2243,28 @@ function _provision_tasks_extra_updates_refused($release, $version, $cli) {
 }
 
 /**
- * Why a Go back cannot set the upgraded site aside, by PHP: a clause.
+ * Why a task cannot give a site a name of its own making, by PHP: a clause.
  *
- * A site's own line in multi-fpm.info names one site. The name the upgraded
- * site is set aside under has none, so there the platform's line counts,
- * else the account's default.
+ * A site's own line in multi-fpm.info names one site. The way-back copy of an
+ * Upgrade and the name a Go back sets the upgraded site aside under have none,
+ * so there the platform's line counts, else the account's default.
  *
  * @param string $said
  *   What the check of the PHP said; it names the line to add where one helps.
- * @param string $aside
- *   The name the upgraded site would get.
+ * @param string $what
+ *   What gets the name, with its verb ('the upgraded site is set aside').
+ * @param string $name
+ *   The name.
  * @param string $title
- *   The name of its platform.
+ *   The name of the platform it is on.
+ * @param string $again
+ *   What to do once the line is there.
  */
-function _provision_tasks_extra_return_php_why($said, $aside, $title) {
-  $why = 'the upgraded site is set aside as ' . $aside . ', a name with no PHP line of its own, and the PHP it would get is too old for ' . $title;
+function _provision_tasks_extra_name_php_why($said, $what, $name, $title, $again) {
+  $why = $what . ' as ' . $name . ', a name with no PHP line of its own, and the PHP it would get is too old for ' . $title;
   $m = array();
   if (preg_match('#add the line "([^"\s]+ [0-9]\.[0-9])" to (~/static/control/(?:fpm|cli)-per-platform\.info)#', (string) $said, $m)) {
-    return $why . '. Add the line "' . $m[1] . '" to ' . $m[2] . ', wait a few minutes, then press Go back again';
+    return $why . '. Add the line "' . $m[1] . '" to ' . $m[2] . ', wait a few minutes, then ' . $again;
   }
   return $why . ' (see above)';
 }
